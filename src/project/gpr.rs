@@ -137,7 +137,9 @@ pub fn check_gpr_not_locked(gpr: &ResolvedGpr) -> Result<()> {
         let Some(contents) = read_text_readonly(&lock_file) else {
             return Err(locked_project_error(&gpr.file_name));
         };
-        if !contents.contains(CHANNEL_LOCK_MARKER)
+        // Ghidra writes a Java properties file and escapes spaces as `\ `.
+        let normalized = contents.replace("\\ ", " ");
+        if !normalized.contains(CHANNEL_LOCK_MARKER)
             || fs::symlink_metadata(&channel_lock_file).is_err()
         {
             return Err(locked_project_error(&gpr.file_name));
@@ -363,5 +365,6 @@ pub(super) fn prepare_attached_gpr(
             program_name: metadata.program_name,
             backup_dir: paths.recovery_backups_dir(md5),
         },
+        server_credentials: None,
     })
 }

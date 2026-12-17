@@ -37,6 +37,7 @@ use crate::state::McpState;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -121,7 +122,16 @@ async fn open_by_path(
             return Err(DomainError::ShuttingDown.into());
         }
         let switched = persist_gpr_open(state, gpr, options.program_name.clone()).await?;
-        return finish_open(state, md5, false, switched, guard, wait).await;
+        return finish_open(
+            state,
+            md5,
+            false,
+            switched,
+            options.server_credentials.clone(),
+            guard,
+            wait,
+        )
+        .await;
     }
 
     let md5 = prepare_binary_open(state, path, options).await?;
@@ -134,7 +144,16 @@ async fn open_by_path(
         }
     }
     let guard = state.lifecycle_lock(&md5)?.lock_owned().await;
-    finish_open(state, md5, options.reimport, false, guard, wait).await
+    finish_open(
+        state,
+        md5,
+        options.reimport,
+        false,
+        options.server_credentials.clone(),
+        guard,
+        wait,
+    )
+    .await
 }
 
 /// Opens or reuses a session by canonical `md5`.
@@ -150,14 +169,32 @@ async fn open_by_md5(
             return Ok(output);
         }
         let guard = state.lifecycle_lock(&md5)?.lock_owned().await;
-        return finish_open(state, md5, false, false, guard, wait).await;
+        return finish_open(
+            state,
+            md5,
+            false,
+            false,
+            options.server_credentials.clone(),
+            guard,
+            wait,
+        )
+        .await;
     }
     let guard = state.lifecycle_lock(&md5)?.lock_owned().await;
     if state.is_shutting_down() {
         return Err(DomainError::ShuttingDown.into());
     }
     let switched = prepare_md5_open(state, &md5, options).await?;
-    finish_open(state, md5, options.reimport, switched, guard, wait).await
+    finish_open(
+        state,
+        md5,
+        options.reimport,
+        switched,
+        options.server_credentials.clone(),
+        guard,
+        wait,
+    )
+    .await
 }
 
 /// Returns the reuse output when `md5` has a ready connected session and no deferred reimport.
@@ -284,6 +321,7 @@ async fn finish_open(
     md5: String,
     reimport_requested: bool,
     program_switched: bool,
+    server_credentials: Option<crate::import::ServerCredentials>,
     guard: OwnedMutexGuard<()>,
     wait: Option<Duration>,
 ) -> Result<(String, Value)> {
@@ -297,7 +335,8 @@ async fn finish_open(
         let current = state.find_session(&md5);
 
         if force_relaunch {
-            let job_id = relaunch_for_options(state, &md5, force_reimport).await?;
+            let job_id =
+                relaunch_for_options(state, &md5, force_reimport, server_credentials).await?;
             (current.is_none() || force_reimport, job_id)
         } else {
             if let Some(session) = current
@@ -319,7 +358,8 @@ async fn finish_open(
                 } else {
                     job_kind::ANALYZE_BINARY
                 };
-                let (prepared, job_id) = begin_launch(state, &md5, kind).await?;
+                let (prepared, job_id) =
+                    begin_launch(state, &md5, kind, server_credentials).await?;
                 tokio::spawn(launch_and_wait(state.clone(), prepared, job_id.clone()));
                 (current.is_none(), job_id)
             }
@@ -358,6 +398,7 @@ async fn relaunch_for_options(
     state: &Arc<McpState>,
     md5: &str,
     force_reimport: bool,
+    server_credentials: Option<crate::import::ServerCredentials>,
 ) -> Result<String> {
     stop_for_relaunch(state, md5, !force_reimport).await;
     if force_reimport {
@@ -369,7 +410,8 @@ async fn relaunch_for_options(
                 message: format!("project reset task failed: {err}"),
             })??;
     }
-    let (prepared, job_id) = begin_launch(state, md5, job_kind::ANALYZE_BINARY).await?;
+    let (prepared, job_id) =
+        begin_launch(state, md5, job_kind::ANALYZE_BINARY, server_credentials).await?;
     tokio::spawn(launch_and_wait(state.clone(), prepared, job_id.clone()));
     Ok(job_id)
 }
@@ -453,7 +495,7 @@ async fn wait_for_launch(state: &McpState, md5: &str) -> Result<()> {
             .await_job(&job_id, Some(state.config.launch_timeout()))
             .await?;
     } else {
-        wait_ready(state, md5, &job_id, state.config.launch_timeout()).await?;
+        wait_ready(state, md5, &job_id, state.config.launch_timeout(), false).await?;
     }
     if !state.session(md5)?.ws_connected {
         return Err(DomainError::disconnected(md5).into());
@@ -480,7 +522,7 @@ async fn recover(state: &Arc<McpState>, md5: &str) -> Result<()> {
         if !current.can_recover() {
             return Err(DomainError::disconnected(&md5).into());
         }
-        begin_launch(state, &md5, job_kind::RECOVER_SESSION_BRIDGE).await?
+        begin_launch(state, &md5, job_kind::RECOVER_SESSION_BRIDGE, None).await?
     };
     launch_and_wait(state.clone(), prepared, job_id).await
 }
@@ -490,17 +532,19 @@ async fn begin_launch(
     state: &McpState,
     md5: &str,
     kind: &'static str,
+    server_credentials: Option<crate::import::ServerCredentials>,
 ) -> Result<(PreparedProject, String)> {
     // Stop any previous JVM first so an attached .gpr project releases its own lock.
     state.detach_bridge(md5, "bridge restarting");
     state.stop_process(md5, Duration::ZERO).await;
     let paths = state.paths.clone();
     let binary_md5 = md5.to_string();
-    let prepared = tokio::task::spawn_blocking(move || prepare_project(&paths, &binary_md5))
+    let mut prepared = tokio::task::spawn_blocking(move || prepare_project(&paths, &binary_md5))
         .await
         .map_err(|err| DomainError::Internal {
             message: format!("project preparation task failed: {err}"),
         })??;
+    prepared.server_credentials = server_credentials;
     state.put_session(&prepared.session_record())?;
     let job = state.insert_job(kind, Some(md5.to_string()));
     state.set_launch_job(md5, Some(job.id.clone()));
@@ -515,10 +559,17 @@ async fn launch_and_wait(
 ) -> Result<()> {
     let md5 = prepared.md5.clone();
     let fresh_import = prepared.is_fresh_binary_import();
+    let password_attempted = prepared.server_credentials.is_some();
     let result = match launch_process(&state, prepared).await {
-        Ok(()) => wait_ready(&state, &md5, &job_id, state.config.launch_timeout())
-            .await
-            .map(drop),
+        Ok(()) => wait_ready(
+            &state,
+            &md5,
+            &job_id,
+            state.config.launch_timeout(),
+            password_attempted,
+        )
+        .await
+        .map(drop),
         Err(err) => Err(err),
     };
     if result.is_err() && fresh_import {
@@ -529,10 +580,22 @@ async fn launch_and_wait(
             tokio::task::spawn_blocking(move || reset_binary_ghidra_project(&paths, &md5_cleanup))
                 .await;
     }
-    let outcome = result.map_err(|err| {
-        crate::process::record_daemon_error(&format!("session {md5} launch failed: {err:#}"));
-        DomainError::from_error(&err)
-    });
+    let outcome = match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some(auth) = detect_auth_required(&state, &md5, password_attempted) {
+                Err(auth)
+            } else {
+                Err(DomainError::from_error(&err))
+            }
+        }
+    };
+    if let Err(error) = &outcome {
+        crate::process::record_daemon_error(&format!(
+            "session {md5} launch failed: {}",
+            error
+        ));
+    }
     if let Err(error) = &outcome {
         state.fail_launch(&md5, &job_id, error.clone()).await;
     }
@@ -583,6 +646,14 @@ fn spawn_ghidra(state: &McpState, prepared: &PreparedProject) -> Result<ManagedC
         .arg(java_path(&prepared.ghidra_launch_root)?)
         .arg(&prepared.ghidra_project_name);
     let (script, extra_script_args) = configure_launch_mode(&mut command, &prepared.launch_mode)?;
+    if let Some(credentials) = &prepared.server_credentials {
+        command.arg("-connect");
+        if let Some(user) = &credentials.user {
+            command.arg(user);
+        }
+        command.arg("-p");
+        command.stdin(Stdio::piped());
+    }
     command
         .arg("-max-cpu")
         .arg(state.config.analysis.max_cpu.to_string())
@@ -625,9 +696,25 @@ fn spawn_ghidra(state: &McpState, prepared: &PreparedProject) -> Result<ManagedC
     );
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    // Each launch starts with fresh logs so auth/error detection reads only this attempt.
+    for log in [
+        state.paths.stdout_log(&prepared.md5),
+        state.paths.stderr_log(&prepared.md5),
+    ] {
+        if let Some(parent) = log.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&log, "");
+    }
     let mut child = ManagedChild::spawn(&mut command).map_err(|err| DomainError::Internal {
         message: format!("spawning analyzeHeadless for ghidra-mcp: {err}"),
     })?;
+    if let Some(credentials) = &prepared.server_credentials {
+        if let Some(mut stdin) = child.take_stdin() {
+            let _ = stdin.write_all(format!("{}\n", credentials.password).as_bytes());
+            let _ = stdin.flush();
+        }
+    }
     if let Some(stdout) = child.take_stdout() {
         let log = state.paths.stdout_log(&prepared.md5);
         spawn_log_forwarder(stdout, log, prepared.agent_token.clone());
@@ -694,6 +781,7 @@ async fn wait_ready(
     md5: &str,
     job_id: &str,
     timeout: Duration,
+    password_attempted: bool,
 ) -> Result<JobRecord> {
     let md5 = normalize_md5(md5)?;
     let lifecycle_lock = state.lifecycle_lock(&md5)?;
@@ -729,6 +817,11 @@ async fn wait_ready(
             }
             .into());
         }
+        if let Some(auth) = detect_auth_required(state, &md5, password_attempted) {
+            drop(guard);
+            state.stop_process(&md5, Duration::ZERO).await;
+            return Err(auth.into());
+        }
         if let Some(status) = state.poll_process_exit(&md5)? {
             drop(guard);
             // Give log forwarder threads a brief moment to flush the final stderr lines.
@@ -761,6 +854,121 @@ async fn wait_ready(
         let wake = deadline.min(Instant::now() + Duration::from_secs(1));
         let _ = tokio::time::timeout_at(wake, notified).await;
     }
+}
+
+/// Detects a Ghidra Server authentication challenge from the headless logs.
+fn detect_auth_required(
+    state: &McpState,
+    md5: &str,
+    password_attempted: bool,
+) -> Option<DomainError> {
+    let mut logs = String::new();
+    for log_path in [state.paths.stdout_log(md5), state.paths.stderr_log(md5)] {
+        if let Ok(contents) = fs::read_to_string(log_path) {
+            logs.push_str(&contents);
+            logs.push('\n');
+        }
+    }
+    let denied = logs.contains("Server access denied")
+        || logs.contains("Headless client not configured to supply required password")
+        || logs.contains("Authentication failed");
+    if !denied {
+        return None;
+    }
+    let mut server = String::new();
+    let mut port = None;
+    let mut user = String::new();
+    for line in logs.lines() {
+        if let Some(rest) = line.split_once("Server access denied (").map(|(_, rest)| rest) {
+            if let Some((authority, _)) = rest.split_once(')') {
+                if let Some((host, raw_port)) = authority.trim().rsplit_once(':') {
+                    if !host.is_empty() {
+                        server = host.to_string();
+                    }
+                    port = raw_port.trim().parse::<u16>().ok().or(port);
+                } else if !authority.trim().is_empty() {
+                    server = authority.trim().to_string();
+                }
+            }
+        }
+        if let Some(rest) = line
+            .split_once("Password authenticating to ")
+            .map(|(_, rest)| rest)
+        {
+            if let Some((host, tail)) = rest.split_once(" as user '") {
+                if server.is_empty() {
+                    server = host.trim().to_string();
+                }
+                if let Some((name, _)) = tail.split_once('\'') {
+                    if !name.is_empty() {
+                        user = name.to_string();
+                    }
+                }
+            }
+        }
+    }
+    let repository = attached_repository(state, md5);
+    if user.is_empty() {
+        user = std::env::var("USER").unwrap_or_default();
+    }
+    let authority = match port {
+        Some(port) if !server.is_empty() => format!("{server}:{port}"),
+        _ => server.clone(),
+    };
+    let subject = if repository.is_empty() {
+        format!("user '{user}' on {authority}")
+    } else {
+        format!("user '{user}' on {authority} ({repository})")
+    };
+    let message = if password_attempted {
+        format!("Ghidra Server rejected the password for {subject}")
+    } else {
+        format!("Ghidra Server authentication required for {subject}")
+    };
+    Some(DomainError::AuthRequired {
+        message,
+        server,
+        port,
+        repository,
+        user,
+        rejected: password_attempted,
+    })
+}
+
+/// Reads the server repository name from an attached `.gpr` project, when available.
+fn attached_repository(state: &McpState, md5: &str) -> String {
+    let attached_path = state.paths.project_dir(md5).join("attached.json");
+    let Ok(bytes) = fs::read(&attached_path) else {
+        return String::new();
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return String::new();
+    };
+    let Some(gpr) = value.get("gprPath").and_then(Value::as_str) else {
+        return String::new();
+    };
+    let gpr_path = Path::new(gpr);
+    let Some(stem) = gpr_path.file_stem().and_then(|s| s.to_str()) else {
+        return String::new();
+    };
+    let Some(parent) = gpr_path.parent() else {
+        return String::new();
+    };
+    let prp = parent.join(format!("{stem}.rep")).join("project.prp");
+    let Ok(text) = fs::read_to_string(prp) else {
+        return String::new();
+    };
+    for line in text.lines() {
+        if line.contains("REPOSITORY_NAME") {
+            if let Some(start) = line.find("VALUE=\"") {
+                let rest = &line[start + 7..];
+                if let Some(end) = rest.find('"') {
+                    return rest[..end].to_string();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 /// Extracts a sanitized user-actionable open or import error from session logs.

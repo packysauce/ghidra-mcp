@@ -213,7 +213,7 @@ pub async fn checkpoint_restore(
         })??;
 
         let (prepared, job_id) =
-            begin_launch(state, &md5, job_kind::RECOVER_SESSION_BRIDGE).await?;
+            begin_launch(state, &md5, job_kind::RECOVER_SESSION_BRIDGE, None).await?;
         tokio::spawn(launch_and_wait(state.clone(), prepared, job_id.clone()));
         (restored, job_id)
     };
@@ -277,7 +277,7 @@ pub async fn reset(
             })??;
 
         if open {
-            let (prepared, job_id) = begin_launch(state, &md5, job_kind::ANALYZE_BINARY).await?;
+            let (prepared, job_id) = begin_launch(state, &md5, job_kind::ANALYZE_BINARY, None).await?;
             tokio::spawn(launch_and_wait(state.clone(), prepared, job_id.clone()));
             (file_name, Some(job_id))
         } else {

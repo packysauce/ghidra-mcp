@@ -114,6 +114,8 @@ pub(super) async fn open_session(daemon: &Daemon, request: Request) -> Result<Ou
         args.base_address.as_deref(),
         args.reimport,
         args.program_name.as_deref(),
+        args.server_user.as_deref(),
+        args.server_password.as_deref(),
     )?;
     let state = &daemon.state;
     let wait = args

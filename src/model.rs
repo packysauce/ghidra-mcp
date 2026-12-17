@@ -233,6 +233,9 @@ pub struct JobRecord {
     pub result: Option<Value>,
     /// The reason for the failure, or the latest error that an analysis reported.
     pub error: Option<String>,
+    /// Structured error envelope when the job failed with a domain error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_data: Option<Value>,
 }
 
 /// The values of [`JobRecord::kind`].

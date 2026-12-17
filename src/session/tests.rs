@@ -300,7 +300,7 @@ async fn completes_handshake_while_other_session_waits_in_reap_or_kill() {
     )
     .await;
 
-    let completed = wait_ready(&state, MD5_B, &job_b.id, Duration::from_millis(500))
+    let completed = wait_ready(&state, MD5_B, &job_b.id, Duration::from_millis(500), false)
         .await
         .expect("Binary B handshake and wait_ready finish while Binary A reaps");
     assert_eq!(completed.status, JobStatus::Completed);

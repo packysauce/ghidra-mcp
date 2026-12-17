@@ -576,6 +576,7 @@ impl McpState {
             progress: None,
             result: None,
             error: None,
+            error_data: None,
         };
         let mut map = self.job_map();
         Self::prune_jobs(&mut map);
@@ -623,10 +624,12 @@ impl McpState {
                         entry.record.status = JobStatus::Completed;
                         entry.record.result = Some(result);
                         entry.record.error = None;
+                        entry.record.error_data = None;
                     }
                     Err(error) => {
                         entry.record.status = JobStatus::Failed;
                         entry.record.error = Some(error.to_string());
+                        entry.record.error_data = Some(error.to_envelope());
                         entry.failure = Some(error);
                     }
                 }
@@ -652,6 +655,7 @@ impl McpState {
             {
                 entry.record.status = JobStatus::Failed;
                 entry.record.error = Some(error.to_string());
+                entry.record.error_data = Some(error.to_envelope());
                 entry.failure = Some(error.clone());
                 entry.finished_at = Some(Instant::now());
                 changed = true;

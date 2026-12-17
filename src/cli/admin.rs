@@ -69,6 +69,12 @@ pub enum SessionCommand {
         /// Replace the saved binary project and run `-import` again.
         #[arg(long)]
         reimport: bool,
+        /// Ghidra Server user ID for a shared .gpr project.
+        #[arg(long)]
+        server_user: Option<String>,
+        /// Ghidra Server password for a shared .gpr project (or set GHIDRA_SERVER_PASSWORD).
+        #[arg(long)]
+        server_password: Option<String>,
         /// Wait until the session is ready.
         #[arg(long)]
         wait: bool,
@@ -342,6 +348,8 @@ pub(super) fn build_open_params(
     base_address: Option<&str>,
     reimport: bool,
     wait: bool,
+    server_user: Option<&str>,
+    server_password: Option<&str>,
 ) -> Result<Value> {
     let options = OpenOptions::from_raw(
         processor,
@@ -350,6 +358,8 @@ pub(super) fn build_open_params(
         base_address,
         reimport,
         program_name,
+        server_user,
+        server_password,
     )?;
     options.validate_for_target(is_gpr_path(path))?;
     options.import.validate_complete()?;
@@ -378,6 +388,12 @@ pub(super) fn build_open_params(
     }
     if options.reimport {
         params.insert("reimport".into(), true.into());
+    }
+    if let Some(creds) = &options.server_credentials {
+        if let Some(user) = &creds.user {
+            params.insert("serverUser".into(), user.clone().into());
+        }
+        params.insert("serverPassword".into(), creds.password.clone().into());
     }
     Ok(Value::Object(params))
 }
@@ -412,6 +428,8 @@ pub async fn session(command: SessionCommand) -> Result<ExitCode> {
             loader,
             base_address,
             reimport,
+            server_user,
+            server_password,
             wait,
             json,
         } => {
@@ -424,6 +442,8 @@ pub async fn session(command: SessionCommand) -> Result<ExitCode> {
                 base_address.as_deref(),
                 reimport,
                 wait,
+                server_user.as_deref(),
+                server_password.as_deref(),
             )?;
             (call("ghidra_session", "open", None, params).await?, json)
         }

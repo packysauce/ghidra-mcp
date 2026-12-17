@@ -154,7 +154,7 @@ use anyhow::Result;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -236,6 +236,11 @@ impl ManagedChild {
     /// Takes the standard error pipe of the child.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.as_mut().and_then(|c| c.stderr.take())
+    }
+
+    /// Takes the standard input pipe of the child.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.as_mut().and_then(|c| c.stdin.take())
     }
 
     /// Examines if the child stopped, without a wait. On Windows, if the child

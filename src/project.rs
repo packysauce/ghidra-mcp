@@ -467,6 +467,8 @@ pub struct PreparedProject {
     pub agent_token: String,
     /// Import vs saved-project launch mode.
     pub launch_mode: LaunchMode,
+    /// Optional Ghidra Server credentials for a shared `.gpr` checkout.
+    pub server_credentials: Option<crate::import::ServerCredentials>,
 }
 
 impl PreparedProject {
@@ -562,6 +564,7 @@ pub fn prepare_project(paths: &McpPaths, md5: &str) -> Result<PreparedProject> {
         agent_token: generate_agent_token(),
         launch_mode,
         md5,
+        server_credentials: None,
     })
 }
 

@@ -246,6 +246,8 @@ fn session_open_flags_parse_and_validate() {
         Some("08000000"),
         true,
         true,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(params["processor"], "ARM:LE:32:Cortex");
@@ -263,6 +265,8 @@ fn session_open_flags_parse_and_validate() {
         None,
         false,
         false,
+        None,
+        None,
     )
     .is_err());
     assert!(super::admin::build_open_params(
@@ -274,6 +278,8 @@ fn session_open_flags_parse_and_validate() {
         None,
         false,
         false,
+        None,
+        None,
     )
     .is_err());
     let gpr_params = super::admin::build_open_params(
@@ -285,6 +291,8 @@ fn session_open_flags_parse_and_validate() {
         None,
         false,
         true,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(gpr_params["programName"], "bootloader");

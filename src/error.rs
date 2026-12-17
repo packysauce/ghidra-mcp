@@ -25,6 +25,9 @@ pub const RPC_CODE_DISCONNECTED: i32 = -32000;
 /// Standard JSON-RPC 2.0 error code for internal server errors.
 pub const RPC_CODE_INTERNAL_ERROR: i32 = -32603;
 
+/// Implementation-defined error code for Ghidra Server authentication challenges.
+pub const RPC_CODE_AUTH_REQUIRED: i32 = -32003;
+
 /// Domain error variants for all failure modes of `ghidra-mcp`.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
@@ -53,6 +56,23 @@ pub enum DomainError {
         target: String,
         /// Explanation of why the target is unavailable.
         reason: String,
+    },
+
+    /// A Ghidra Server shared project requires password authentication.
+    #[error("{message}")]
+    AuthRequired {
+        /// Human-readable authentication challenge summary.
+        message: String,
+        /// Ghidra Server host name.
+        server: String,
+        /// Ghidra Server port, when known.
+        port: Option<u16>,
+        /// Repository name, when known.
+        repository: String,
+        /// User name requested by the server.
+        user: String,
+        /// `true` when a supplied password was rejected.
+        rejected: bool,
     },
 
     /// The session has no active bridge agent connection.
@@ -187,6 +207,7 @@ impl DomainError {
             | Self::AgentTimeout { .. }
             | Self::RequestInFlight { .. } => RPC_CODE_SESSION_LOCK_TIMEOUT,
             Self::MissingTarget { .. } => RPC_CODE_MISSING_TARGET,
+            Self::AuthRequired { .. } => RPC_CODE_AUTH_REQUIRED,
             Self::Disconnected { .. } | Self::ShuttingDown => RPC_CODE_DISCONNECTED,
             Self::TransactionFailed { .. }
             | Self::BridgeInternal { .. }
@@ -201,6 +222,7 @@ impl DomainError {
             Self::InvalidArgument { .. } => "invalid_argument",
             Self::SessionLockTimeout { .. } => "session_lock_timeout",
             Self::MissingTarget { .. } => "missing_target",
+            Self::AuthRequired { .. } => "auth_required",
             Self::Disconnected { .. } => "disconnected",
             Self::AgentTimeout { .. } => "agent_timeout",
             Self::RequestInFlight { .. } => "request_in_flight",
@@ -225,6 +247,20 @@ impl DomainError {
             Self::MissingTarget { target, reason } => {
                 Some(json!({ "target": target, "reason": reason }))
             }
+            Self::AuthRequired {
+                server,
+                port,
+                repository,
+                user,
+                rejected,
+                ..
+            } => Some(json!({
+                "server": server,
+                "port": port,
+                "repository": repository,
+                "user": user,
+                "rejected": rejected
+            })),
             Self::Disconnected { md5 } | Self::RequestInFlight { md5 } => {
                 Some(json!({ "md5": md5 }))
             }
@@ -304,5 +340,33 @@ impl DomainError {
         Self::TransactionFailed {
             reason: reason.into(),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_required_serializes_machine_readable_challenge() {
+        let error = DomainError::AuthRequired {
+            message: "Ghidra Server authentication required for user 'packy' on host:13100".into(),
+            server: "host".into(),
+            port: Some(13100),
+            repository: "gsp620".into(),
+            user: "packy".into(),
+            rejected: false,
+        };
+        assert_eq!(error.rpc_code(), RPC_CODE_AUTH_REQUIRED);
+        assert_eq!(error.machine_code(), "auth_required");
+        let envelope = error.to_envelope();
+        let data = &envelope["response"]["error"]["data"];
+        assert_eq!(data["type"], "auth_required");
+        assert_eq!(data["details"]["server"], "host");
+        assert_eq!(data["details"]["port"], 13100);
+        assert_eq!(data["details"]["repository"], "gsp620");
+        assert_eq!(data["details"]["user"], "packy");
+        assert_eq!(data["details"]["rejected"], false);
     }
 }

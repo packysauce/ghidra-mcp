@@ -110,6 +110,14 @@ pub(super) const LOCAL_OPERATIONS: &[LocalOperation] = &[
                         "default": false,
                         "description": "Replace the saved binary project and run -import again"
                     },
+                    "serverUser": {
+                        "type": "string",
+                        "description": "Ghidra Server user ID for -connect on a shared .gpr project"
+                    },
+                    "serverPassword": {
+                        "type": "string",
+                        "description": "Ghidra Server password for a shared .gpr project (never persisted)"
+                    },
                     "wait": { "type": "boolean", "default": false },
                     "timeoutMs": { "type": "integer", "minimum": 1 }
                 },
@@ -624,6 +632,10 @@ struct OpenArgs {
     /// Re-import the binary and discard its saved internal project.
     #[serde(default)]
     reimport: bool,
+    /// Optional Ghidra Server user ID for a shared `.gpr` project.
+    server_user: Option<String>,
+    /// Optional Ghidra Server password for a shared `.gpr` project.
+    server_password: Option<String>,
     /// Wait until the session is ready.
     #[serde(default)]
     wait: bool,

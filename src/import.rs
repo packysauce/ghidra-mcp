@@ -111,6 +111,24 @@ impl ImportOptions {
     }
 }
 
+/// Ghidra Server credentials for a headless shared-project launch.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ServerCredentials {
+    /// Optional user ID passed to `analyzeHeadless -connect`.
+    pub user: Option<String>,
+    /// Password written to `analyzeHeadless` standard input.
+    pub password: String,
+}
+
+impl std::fmt::Debug for ServerCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerCredentials")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Validated session-open options for binary imports and `.gpr` attachment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenOptions {
@@ -120,12 +138,17 @@ pub struct OpenOptions {
     pub reimport: bool,
     /// Target program name or project path inside an attached `.gpr` project.
     pub program_name: Option<String>,
+    /// Optional Ghidra Server credentials for a shared `.gpr` checkout.
+    pub server_credentials: Option<ServerCredentials>,
 }
 
 impl OpenOptions {
     /// Returns `true` when no import flag, reimport flag, or program name is set.
     pub fn is_empty(&self) -> bool {
-        self.import.is_empty() && !self.reimport && self.program_name.is_none()
+        self.import.is_empty()
+            && !self.reimport
+            && self.program_name.is_none()
+            && self.server_credentials.is_none()
     }
 
     /// Validates raw session-open options.
@@ -140,13 +163,47 @@ impl OpenOptions {
         base_address: Option<&str>,
         reimport: bool,
         program_name: Option<&str>,
+        server_user: Option<&str>,
+        server_password: Option<&str>,
     ) -> Result<Self> {
         let import = ImportOptions::from_raw(processor, compiler_spec, loader, base_address)?;
         let program_name = program_name.map(normalize_program_name).transpose()?;
+        let server_credentials = match (server_user, server_password) {
+            (None, None) => None,
+            (user, Some(password)) => {
+                if password.is_empty() {
+                    return Err(DomainError::invalid_argument(
+                        "serverPassword",
+                        "serverPassword must not be empty",
+                    )
+                    .into());
+                }
+                if password.contains(['\r', '\n', '\0']) {
+                    return Err(DomainError::invalid_argument(
+                        "serverPassword",
+                        "serverPassword must be a single line",
+                    )
+                    .into());
+                }
+                let user = user.map(normalize_server_user).transpose()?;
+                Some(ServerCredentials {
+                    user,
+                    password: password.to_string(),
+                })
+            }
+            (Some(_), None) => {
+                return Err(DomainError::invalid_argument(
+                    "serverPassword",
+                    "serverPassword is required when serverUser is set",
+                )
+                .into());
+            }
+        };
         Ok(Self {
             import,
             reimport,
             program_name,
+            server_credentials,
         })
     }
 
@@ -163,6 +220,13 @@ impl OpenOptions {
                 return Err(DomainError::invalid_argument(
                     "programName",
                     "programName is valid only for .gpr project paths",
+                )
+                .into());
+            }
+            if self.server_credentials.is_some() {
+                return Err(DomainError::invalid_argument(
+                    "serverUser",
+                    "server credentials are valid only for shared .gpr project paths",
                 )
                 .into());
             }
@@ -230,6 +294,28 @@ pub fn hex_encode(value: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Validates and trims a Ghidra Server user ID for `-connect`.
+///
+/// # Errors
+///
+/// Fails when `value` is empty, starts with `-`, or contains whitespace or control characters.
+pub fn normalize_server_user(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(DomainError::invalid_argument(
+            "serverUser",
+            "serverUser must be a nonempty user ID without whitespace",
+        )
+        .into());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Validates and trims a Ghidra language ID (`arch:endian:size:variant...`).
@@ -401,4 +487,27 @@ pub fn normalize_program_name(value: &str) -> Result<String> {
         .into());
     }
     Ok(trimmed.to_string())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_credentials_are_redacted_and_validated() {
+        let opts = OpenOptions::from_raw(
+            None, None, None, None, false, Some("kernel_ga10x.elf"), Some("packy"),
+            Some("secret"),
+        )
+        .unwrap();
+        assert_eq!(opts.server_credentials.as_ref().unwrap().user.as_deref(), Some("packy"));
+        assert!(!format!("{opts:?}").contains("secret"));
+        assert!(opts.validate_for_target(false).is_err());
+        assert!(opts.validate_for_target(true).is_ok());
+        assert!(OpenOptions::from_raw(
+            None, None, None, None, false, None, Some("packy"), None
+        )
+        .is_err());
+    }
 }

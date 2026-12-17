@@ -297,6 +297,7 @@ impl UploadService {
             import: grant.import_options,
             reimport: grant.reimport,
             program_name: None,
+            server_credentials: None,
         };
         let (_, result) = crate::session::open_with_options(
             &self.state,
