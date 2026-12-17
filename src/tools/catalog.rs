@@ -58,6 +58,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("reference", "for reference data"),
     ("comment", "for comment data"),
     ("data_type", "for data type data"),
+    ("script", "for script discovery, source, and execution"),
     ("batch", "for batch data"),
 ];
 
