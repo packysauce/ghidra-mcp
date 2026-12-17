@@ -638,8 +638,11 @@ async fn launch_process(state: &Arc<McpState>, prepared: PreparedProject) -> Res
 fn spawn_ghidra(state: &McpState, prepared: &PreparedProject) -> Result<ManagedChild> {
     state.paths.ensure_layout()?;
     let analyze_headless = java_path(&crate::ghidra::analyze_headless(&state.config)?)?;
-    let runtime_dir = &state.paths.runtime_dir;
-    let jar = bridge::install_runtime(runtime_dir)?;
+    // Keep Ghidra's -scriptPath isolated from runtime aliases (attached/<md5>
+    // can symlink to a project parent such as $HOME, which Ghidra would scan
+    // recursively as a package tree).
+    let scripts_dir = state.paths.runtime_dir.join("scripts");
+    let jar = bridge::install_runtime(&scripts_dir)?;
 
     let mut command = Command::new(analyze_headless);
     command
@@ -658,7 +661,7 @@ fn spawn_ghidra(state: &McpState, prepared: &PreparedProject) -> Result<ManagedC
         .arg("-max-cpu")
         .arg(state.config.analysis.max_cpu.to_string())
         .arg("-scriptPath")
-        .arg(java_path(runtime_dir)?)
+        .arg(java_path(&scripts_dir)?)
         .arg("-postScript")
         .arg(script);
     for arg in &extra_script_args {
