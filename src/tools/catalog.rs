@@ -54,6 +54,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("analysis", "for auto-analysis"),
     ("decompilation", "for decompilation data"),
     ("symbol", "for symbol data"),
+    ("namespace", "for namespace data"),
     ("reference", "for reference data"),
     ("comment", "for comment data"),
     ("data_type", "for data type data"),
