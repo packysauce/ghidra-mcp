@@ -15,11 +15,14 @@ use std::time::Duration;
 
 mod handlers;
 use handlers::{
-    attach_session, cancel_job, daemon_status, debug_breakpoint_delete, debug_breakpoint_list,
+    attach_session, bsim_compare, bsim_search, cancel_job, daemon_status, debug_breakpoint_delete, debug_breakpoint_list,
     debug_breakpoint_set, debug_capabilities, debug_execution_continue, debug_execution_step,
     debug_memory_read, debug_modules_list, debug_registers_list, debug_session_attach,
     debug_session_close, debug_session_get, debug_session_launch, debug_session_list,
-    debug_stack_get, debug_trace_events, open_session, shutdown_daemon, start_analysis,
+    debug_stack_get, debug_trace_events, diff_capabilities, diff_programs, bsim_capabilities,
+    vt_capabilities, open_session, shutdown_daemon,
+    start_analysis, vt_apply_match, vt_create_session, vt_delete_session, vt_get_session,
+    vt_list_matches, vt_list_sessions, vt_review_match,
 };
 
 /// An operation that the daemon runs.
@@ -73,6 +76,105 @@ const READ: Effects = Effects {
 /// Returns the schema of `params` without parameters.
 fn no_params() -> Value {
     json!({ "type": "object", "properties": {}, "additionalProperties": false })
+}
+
+fn diff_run_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sourceMd5": { "type": "string", "minLength": 1 },
+            "targetMd5": { "type": "string", "minLength": 1 }
+        },
+        "required": ["sourceMd5", "targetMd5"],
+        "additionalProperties": false
+    })
+}
+
+fn vt_create_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sourceMd5": { "type": "string", "minLength": 1 },
+            "targetMd5": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "maxLength": 200 }
+        },
+        "required": ["sourceMd5", "targetMd5"],
+        "additionalProperties": false
+    })
+}
+
+fn vt_session_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "sessionId": { "type": "string", "minLength": 1 } },
+        "required": ["sessionId"],
+        "additionalProperties": false
+    })
+}
+
+fn vt_match_list_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 },
+            "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] }
+        },
+        "required": ["sessionId"],
+        "additionalProperties": false
+    })
+}
+
+fn vt_review_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 },
+            "matchId": { "type": "string", "minLength": 1 },
+            "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] }
+        },
+        "required": ["sessionId", "matchId", "status"],
+        "additionalProperties": false
+    })
+}
+
+fn vt_apply_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 },
+            "matchId": { "type": "string", "minLength": 1 }
+        },
+        "required": ["sessionId", "matchId"],
+        "additionalProperties": false
+    })
+}
+
+fn bsim_search_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sourceMd5": { "type": "string", "minLength": 1 },
+            "sourceEntry": { "type": "string", "minLength": 1 },
+            "targetMd5": { "type": "string", "minLength": 1 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+        },
+        "required": ["sourceMd5", "sourceEntry"],
+        "additionalProperties": false
+    })
+}
+
+fn bsim_compare_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sourceMd5": { "type": "string", "minLength": 1 },
+            "sourceEntry": { "type": "string", "minLength": 1 },
+            "targetMd5": { "type": "string", "minLength": 1 },
+            "targetEntry": { "type": "string", "minLength": 1 }
+        },
+        "required": ["sourceMd5", "sourceEntry", "targetMd5", "targetEntry"],
+        "additionalProperties": false
+    })
 }
 
 fn debug_launch_schema() -> Value {
@@ -781,6 +883,123 @@ pub(super) const LOCAL_OPERATIONS: &[LocalOperation] = &[
         md5: Md5Rule::Required,
         basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
         run: |daemon, request| Box::pin(debug_trace_events(daemon, request)),
+    },
+    LocalOperation {
+        domain: "diff",
+        name: "capabilities",
+        description: "Report cross-program analysis family capability (B15 proof).",
+        schema: no_params,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(diff_capabilities(daemon, request)),
+    },
+    LocalOperation {
+        domain: "diff",
+        name: "run",
+        description: "Compute a program-to-program diff of functions, symbols and data types.",
+        schema: diff_run_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(diff_programs(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "capabilities",
+        description: "Report version-tracking capability (B15 proof).",
+        schema: no_params,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_capabilities(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "session.create",
+        description: "Create a version-tracking proof session from a diff of two loaded programs.",
+        schema: vt_create_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_create_session(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "session.list",
+        description: "List version-tracking sessions.",
+        schema: no_params,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_list_sessions(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "session.get",
+        description: "Get one version-tracking session.",
+        schema: vt_session_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_get_session(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "session.delete",
+        description: "Delete a version-tracking session.",
+        schema: vt_session_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_delete_session(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "match.list",
+        description: "List version-tracking matches.",
+        schema: vt_match_list_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_list_matches(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "match.review",
+        description: "Set a match status to pending, accepted or rejected.",
+        schema: vt_review_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_review_match(daemon, request)),
+    },
+    LocalOperation {
+        domain: "version_tracking",
+        name: "match.apply",
+        description: "Apply a function match by renaming the target function.",
+        schema: vt_apply_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(vt_apply_match(daemon, request)),
+    },
+    LocalOperation {
+        domain: "bsim",
+        name: "capabilities",
+        description: "Report BSim signature proof capability (B15 proof).",
+        schema: no_params,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(bsim_capabilities(daemon, request)),
+    },
+    LocalOperation {
+        domain: "bsim",
+        name: "search",
+        description: "Search ready sessions for functions with a similar signature.",
+        schema: bsim_search_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(bsim_search(daemon, request)),
+    },
+    LocalOperation {
+        domain: "bsim",
+        name: "compare",
+        description: "Compare two function signatures.",
+        schema: bsim_compare_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(bsim_compare(daemon, request)),
     },
     LocalOperation {
         domain: "job",

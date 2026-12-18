@@ -36,6 +36,7 @@ mod checkpoint;
 mod cli;
 mod config;
 mod daemon;
+mod analysis_family;
 mod debug;
 mod error;
 mod ghidra;

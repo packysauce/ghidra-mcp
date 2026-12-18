@@ -64,6 +64,9 @@ const DOMAINS: &[(&str, &str)] = &[
     ("search", "for server-side program text, instruction, and memory search"),
     ("transaction", "for explicit transactions and change ids"),
     ("debugger", "for debugger/trace proof sessions, breakpoints, registers, stack and trace events"),
+    ("diff", "for program-to-program diff over functions, symbols and data types"),
+    ("version_tracking", "for version-tracking proof sessions, match review and apply"),
+    ("bsim", "for BSim-style function signature search and compare"),
     ("batch", "for batch data"),
 ];
 

@@ -18,6 +18,7 @@
 
 use crate::config::McpConfig;
 use crate::error::DomainError;
+use crate::analysis_family::VtSession;
 use crate::debug::DebugSessionRecord;
 use crate::model::{JobRecord, JobStatus, RpcEnvelope, RpcError, SessionRecord, SessionStatus};
 use crate::paths::{atomic_write, McpPaths};
@@ -157,6 +158,8 @@ pub struct McpState {
     next_event_seq: AtomicU64,
     /// B14 debugger/trace proof sessions, keyed by debug session id.
     debug_sessions: Mutex<HashMap<String, DebugSessionRecord>>,
+    /// B15 version-tracking proof sessions, keyed by session id.
+    vt_sessions: Mutex<HashMap<String, VtSession>>,
 }
 
 impl McpState {
@@ -179,6 +182,7 @@ impl McpState {
             events: Mutex::default(),
             next_event_seq: AtomicU64::new(1),
             debug_sessions: Mutex::default(),
+            vt_sessions: Mutex::default(),
         }))
     }
 
@@ -385,6 +389,76 @@ impl McpState {
             .expect("debug state lock poisoned");
         map.remove(id).ok_or_else(|| {
             DomainError::missing_target(id, format!("unknown debug session: {id}")).into()
+        })
+    }
+
+    /// Stores a version-tracking proof session.
+    pub fn put_vt_session(&self, session: VtSession) {
+        self.vt_sessions
+            .lock()
+            .expect("vt state lock poisoned")
+            .insert(session.id.clone(), session);
+    }
+
+    /// Returns one version-tracking session.
+    pub fn vt_session(&self, id: &str) -> Result<VtSession> {
+        self.vt_sessions
+            .lock()
+            .expect("vt state lock poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                DomainError::missing_target(id, format!("unknown version-tracking session: {id}"))
+                    .into()
+            })
+    }
+
+    /// Lists version-tracking sessions, newest first.
+    pub fn vt_sessions(&self) -> Vec<VtSession> {
+        let mut sessions: Vec<VtSession> = self
+            .vt_sessions
+            .lock()
+            .expect("vt state lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        sessions.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| a.id.cmp(&b.id)));
+        sessions
+    }
+
+    /// Mutates and returns a version-tracking session.
+    pub fn update_vt_session(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut VtSession),
+    ) -> Result<VtSession> {
+        let mut map = self
+            .vt_sessions
+            .lock()
+            .expect("vt state lock poisoned");
+        let Some(session) = map.get_mut(id) else {
+            return Err(DomainError::missing_target(
+                id,
+                format!("unknown version-tracking session: {id}"),
+            )
+            .into());
+        };
+        update(session);
+        let copy = session.clone();
+        drop(map);
+        self.notify.notify_waiters();
+        Ok(copy)
+    }
+
+    /// Removes a version-tracking session.
+    pub fn remove_vt_session(&self, id: &str) -> Result<VtSession> {
+        let mut map = self
+            .vt_sessions
+            .lock()
+            .expect("vt state lock poisoned");
+        map.remove(id).ok_or_else(|| {
+            DomainError::missing_target(id, format!("unknown version-tracking session: {id}"))
+                .into()
         })
     }
 
@@ -1085,6 +1159,7 @@ fn test_state_with_options(
         events: Mutex::default(),
         next_event_seq: AtomicU64::new(1),
         debug_sessions: Mutex::default(),
+        vt_sessions: Mutex::default(),
     })
 }
 

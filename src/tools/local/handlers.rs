@@ -10,7 +10,7 @@ use super::{
 use crate::error::DomainError;
 use crate::import::{is_gpr_path, OpenOptions};
 use crate::model::{job_kind, JobStatus, SessionRecord};
-use crate::{analysis, debug, session};
+use crate::{analysis, analysis_family, debug, session};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -546,4 +546,238 @@ pub(super) async fn debug_trace_events(daemon: &Daemon, request: Request) -> Res
         format!("Found {} debugger event(s)", events.len()),
         json!({ "events": events, "next": next }),
     ))
+}
+#[derive(Deserialize)]
+struct DiffRunArgs {
+    #[serde(rename = "sourceMd5")]
+    source_md5: String,
+    #[serde(rename = "targetMd5")]
+    target_md5: String,
+}
+
+#[derive(Deserialize)]
+struct VtCreateArgs {
+    #[serde(rename = "sourceMd5")]
+    source_md5: String,
+    #[serde(rename = "targetMd5")]
+    target_md5: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VtSessionArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+struct VtMatchListArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VtReviewArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(rename = "matchId")]
+    match_id: String,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct VtApplyArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(rename = "matchId")]
+    match_id: String,
+}
+
+#[derive(Deserialize)]
+struct BsimSearchArgs {
+    #[serde(rename = "sourceMd5")]
+    source_md5: String,
+    #[serde(rename = "sourceEntry")]
+    source_entry: String,
+    #[serde(rename = "targetMd5")]
+    target_md5: Option<String>,
+    #[serde(default = "default_bsim_limit")]
+    limit: usize,
+}
+
+fn default_bsim_limit() -> usize {
+    50
+}
+
+#[derive(Deserialize)]
+struct BsimCompareArgs {
+    #[serde(rename = "sourceMd5")]
+    source_md5: String,
+    #[serde(rename = "sourceEntry")]
+    source_entry: String,
+    #[serde(rename = "targetMd5")]
+    target_md5: String,
+    #[serde(rename = "targetEntry")]
+    target_entry: String,
+}
+
+pub(super) async fn diff_capabilities(_daemon: &Daemon, _request: Request) -> Result<Output> {
+    Ok((
+        "Cross-program analysis family available (B15 proof)".to_string(),
+        json!({
+            "available": true,
+            "mode": "program-diff-and-vt-proof",
+            "features": ["diff", "version-tracking", "bsim-signature-proof"],
+        }),
+    ))
+}
+
+pub(super) async fn diff_programs(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: DiffRunArgs = parse(&request.label, request.params)?;
+    let diff = analysis_family::diff_programs(&daemon.state, &args.source_md5, &args.target_md5).await?;
+    Ok((
+        format!(
+            "Diffed {}: {} function(s), {} symbol(s), {} data type(s)",
+            args.target_md5,
+            diff.functions.len(),
+            diff.symbols.len(),
+            diff.data_types.len()
+        ),
+        serde_json::to_value(&diff)?,
+    ))
+}
+
+pub(super) async fn vt_capabilities(_daemon: &Daemon, _request: Request) -> Result<Output> {
+    Ok((
+        "Version tracking available (B15 proof)".to_string(),
+        json!({
+            "available": true,
+            "mode": "version-tracking-proof",
+            "features": ["session.create", "match.list", "match.review", "match.apply"],
+        }),
+    ))
+}
+
+pub(super) async fn vt_create_session(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: VtCreateArgs = parse(&request.label, request.params)?;
+    let session = analysis_family::create_vt_session(
+        &daemon.state,
+        &args.source_md5,
+        &args.target_md5,
+        args.name,
+    )
+    .await?;
+    Ok((
+        format!("Created version-tracking session {} with {} match(es)", session.id, session.matches.len()),
+        json!({ "session": session }),
+    ))
+}
+
+pub(super) async fn vt_list_sessions(daemon: &Daemon, _request: Request) -> Result<Output> {
+    let sessions = daemon.state.vt_sessions();
+    Ok((
+        format!("Found {} version-tracking session(s)", sessions.len()),
+        json!({ "sessions": sessions }),
+    ))
+}
+
+pub(super) async fn vt_get_session(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: VtSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.vt_session(&args.session_id)?;
+    Ok((
+        format!("Fetched version-tracking session {}", session.id),
+        json!({ "session": session }),
+    ))
+}
+
+pub(super) async fn vt_delete_session(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: VtSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.remove_vt_session(&args.session_id)?;
+    Ok((
+        format!("Deleted version-tracking session {}", session.id),
+        json!({ "deleted": true, "session": session }),
+    ))
+}
+
+pub(super) async fn vt_list_matches(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: VtMatchListArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.vt_session(&args.session_id)?;
+    let items: Vec<_> = session
+        .matches
+        .into_iter()
+        .filter(|item| args.status.as_deref().is_none_or(|status| item.status == status))
+        .collect();
+    Ok((
+        format!("Found {} version-tracking match(es)", items.len()),
+        json!({ "items": items }),
+    ))
+}
+
+pub(super) async fn vt_review_match(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: VtReviewArgs = parse(&request.label, request.params)?;
+    let item = analysis_family::review_vt_match(
+        &daemon.state,
+        &args.session_id,
+        &args.match_id,
+        &args.status,
+    )?;
+    Ok((
+        format!("Match {} is {}", item.id, item.status),
+        json!({ "match": item }),
+    ))
+}
+
+pub(super) async fn vt_apply_match(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: VtApplyArgs = parse(&request.label, request.params)?;
+    let value = analysis_family::apply_vt_match(&daemon.state, &args.session_id, &args.match_id).await?;
+    Ok((
+        format!("Applied version-tracking match {}", args.match_id),
+        value,
+    ))
+}
+
+pub(super) async fn bsim_capabilities(_daemon: &Daemon, _request: Request) -> Result<Output> {
+    Ok((
+        "BSim signature proof available (B15 proof)".to_string(),
+        json!({
+            "available": true,
+            "mode": "bsim-signature-proof",
+            "features": ["search", "compare"],
+        }),
+    ))
+}
+
+pub(super) async fn bsim_search(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: BsimSearchArgs = parse(&request.label, request.params)?;
+    let value = analysis_family::bsim_search(
+        &daemon.state,
+        &args.source_md5,
+        &args.source_entry,
+        args.target_md5.as_deref(),
+        args.limit,
+    )
+    .await?;
+    let count = value
+        .get("matches")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    Ok((format!("Found {count} signature match(es)"), value))
+}
+
+pub(super) async fn bsim_compare(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: BsimCompareArgs = parse(&request.label, request.params)?;
+    let value = analysis_family::bsim_compare(
+        &daemon.state,
+        &args.source_md5,
+        &args.source_entry,
+        &args.target_md5,
+        &args.target_entry,
+    )
+    .await?;
+    let score = value.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+    Ok((format!("Signature score {score:.2}"), value))
 }
