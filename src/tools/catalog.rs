@@ -60,6 +60,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("data_type", "for data type data"),
     ("script", "for script discovery, source, and execution"),
     ("bookmark", "for program bookmarks"),
+    ("search", "for server-side program text, instruction, and memory search"),
     ("batch", "for batch data"),
 ];
 
