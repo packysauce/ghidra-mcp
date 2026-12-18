@@ -10,6 +10,7 @@ use super::{
 use crate::error::DomainError;
 use crate::import::{is_gpr_path, OpenOptions};
 use crate::model::{job_kind, JobStatus, SessionRecord};
+use crate::upload::PrepareParams;
 use crate::{analysis, analysis_family, debug, session};
 use anyhow::Result;
 use serde::Deserialize;
@@ -780,4 +781,47 @@ pub(super) async fn bsim_compare(daemon: &Daemon, request: Request) -> Result<Ou
     .await?;
     let score = value.get("score").and_then(Value::as_f64).unwrap_or(0.0);
     Ok((format!("Signature score {score:.2}"), value))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadBeginArgs {
+    #[serde(flatten)]
+    prepare: PrepareParams,
+    #[serde(default)]
+    chunk_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadChunkArgs {
+    upload_id: String,
+    offset: u64,
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadUploadIdArgs {
+    upload_id: String,
+}
+
+pub(super) async fn upload_begin(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: UploadBeginArgs = parse(&request.label, request.params)?;
+    daemon.uploads.begin(md5, args.prepare, args.chunk_size)
+}
+
+pub(super) async fn upload_chunk(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: UploadChunkArgs = parse(&request.label, request.params)?;
+    daemon.uploads.chunk(&args.upload_id, args.offset, &args.data)
+}
+
+pub(super) async fn upload_commit(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: UploadUploadIdArgs = parse(&request.label, request.params)?;
+    daemon.uploads.commit(&args.upload_id).await
+}
+
+pub(super) async fn upload_cancel(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: UploadUploadIdArgs = parse(&request.label, request.params)?;
+    daemon.uploads.cancel(&args.upload_id)
 }

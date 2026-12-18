@@ -445,3 +445,61 @@ async fn post_upload_preserves_origin_parity_and_grant_consumption_order() {
         json!({ "error": "upload credential has expired or was used" })
     );
 }
+
+#[test]
+fn chunked_upload_begin_chunk_validation_and_cancel() {
+    let (_root, _state, uploads, _app) = upload_router();
+    let payload = b"hello chunked";
+    let md5 = format!("{:x}", md5::compute(payload));
+    let params = PrepareParams {
+        file_name: "chunked.bin".to_string(),
+        size: NonZeroU64::new(payload.len() as u64).unwrap(),
+        processor: None,
+        compiler_spec: None,
+        loader: None,
+        base_address: None,
+        reimport: false,
+    };
+    let (_, begin) = uploads.begin(md5.clone(), params, Some(6)).unwrap();
+    let upload_id = begin["uploadId"].as_str().unwrap().to_string();
+    assert_eq!(begin["chunkSize"], 6);
+    assert_eq!(begin["size"], 13);
+    assert_eq!(begin["md5"], md5);
+
+    // "hello " = aGVsbG8g, then "chunked" (7 bytes) = Y2h1bmtlZA==
+    let (_, first) = uploads.chunk(&upload_id, 0, "aGVsbG8g").unwrap();
+    assert_eq!(first["received"], 6);
+    assert_eq!(first["complete"], false);
+    // Out-of-order offsets and invalid base64 are rejected.
+    assert!(uploads.chunk(&upload_id, 99, "Y2h1bmtlZA==").is_err());
+    assert!(uploads.chunk(&upload_id, 6, "not base64!").is_err());
+    // Incomplete commit is rejected without deleting session.
+    let incomplete = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(uploads.commit(&upload_id));
+    assert!(incomplete.is_err());
+
+    let (_, second) = uploads.chunk(&upload_id, 6, "Y2h1bmtlZA==").unwrap();
+    assert_eq!(second["received"], 13);
+    assert_eq!(second["complete"], true);
+    // A completed upload can still be cancelled before commit.
+    let (_, cancelled) = uploads.cancel(&upload_id).unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+    assert!(uploads.chunk(&upload_id, 13, "AA==").is_err());
+
+    // Second session: chunking beyond the declared size is refused.
+    let params = PrepareParams {
+        file_name: "small.bin".to_string(),
+        size: NonZeroU64::new(4).unwrap(),
+        processor: None,
+        compiler_spec: None,
+        loader: None,
+        base_address: None,
+        reimport: false,
+    };
+    let (_, begin) = uploads.begin("0123456789abcdef0123456789abcdef".into(), params, None).unwrap();
+    let small_id = begin["uploadId"].as_str().unwrap();
+    assert!(uploads.chunk(small_id, 0, "aGVsbG8g").is_err());
+    uploads.cancel(small_id).unwrap();
+}

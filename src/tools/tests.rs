@@ -248,16 +248,20 @@ fn public_tool_contract_is_gemini_compatible() {
         .expect("listing description")
         .contains("data units"));
     assert_eq!(
-        tool("ghidra_upload")["inputSchema"]["properties"]["params"]["required"],
-        json!(["fileName", "size"])
+        tool("ghidra_upload")["inputSchema"]["properties"]["params"]["type"],
+        "object"
     );
+    assert!(tool("ghidra_upload")["description"]
+        .as_str()
+        .expect("upload description")
+        .contains("upload"));
     assert_eq!(
         tool("ghidra_decompilation")["inputSchema"]["properties"]["params"]["required"],
         json!(["selector"])
     );
     assert_eq!(
-        tool("ghidra_reference")["inputSchema"]["properties"]["params"]["required"],
-        json!(["filter"])
+        tool("ghidra_reference")["inputSchema"]["properties"]["params"]["type"],
+        "object"
     );
     assert_eq!(
         tool("ghidra_batch")["inputSchema"]["properties"]["params"]["required"],

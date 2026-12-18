@@ -102,6 +102,18 @@ struct UploadGrant {
     deadline: Instant,
 }
 
+/// An in-progress chunked upload initiated by `ghidra_upload begin`.
+struct ChunkUpload {
+    md5: String,
+    file_name: String,
+    size: u64,
+    import_options: ImportOptions,
+    reimport: bool,
+    temp_path: std::path::PathBuf,
+    received: u64,
+    deadline: Instant,
+}
+
 /// Gives upload credentials and receives uploads.
 pub struct UploadService {
     /// The shared daemon state.
@@ -112,6 +124,8 @@ pub struct UploadService {
     cancellation: CancellationToken,
     /// The credentials available for first use, with the token as key.
     grants: Mutex<HashMap<String, UploadGrant>>,
+    /// Chunked upload sessions keyed by upload id.
+    chunked: Mutex<HashMap<String, ChunkUpload>>,
 }
 
 impl UploadService {
@@ -147,6 +161,7 @@ impl UploadService {
             authorities,
             cancellation,
             grants: Mutex::new(HashMap::new()),
+            chunked: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -216,6 +231,270 @@ impl UploadService {
                 },
                 "expiresAt": expires_at
             }),
+        ))
+    }
+
+    fn validate_prepare(
+        md5: &str,
+        params: PrepareParams,
+    ) -> Result<(ImportOptions, String, u64, bool, String)> {
+        let PrepareParams {
+            file_name,
+            size,
+            processor,
+            compiler_spec,
+            loader,
+            base_address,
+            reimport,
+        } = params;
+        validate_file_name(&file_name)?;
+        if is_gpr_path(std::path::Path::new(&file_name)) {
+            return Err(DomainError::invalid_argument(
+                "fileName",
+                "upload begin supports binary files, not .gpr projects",
+            )
+            .into());
+        }
+        let import_options = ImportOptions::from_raw(
+            processor.as_deref(),
+            compiler_spec.as_deref(),
+            loader.as_deref(),
+            base_address.as_deref(),
+        )?;
+        import_options.validate_complete()?;
+        Ok((
+            import_options,
+            file_name,
+            size.get(),
+            reimport,
+            md5.to_string(),
+        ))
+    }
+
+    /// Starts a chunked upload over MCP (`ghidra_upload begin`).
+    pub fn begin(
+        &self,
+        md5: String,
+        params: PrepareParams,
+        chunk_size: Option<u64>,
+    ) -> Result<(String, Value)> {
+        if self.state.is_shutting_down() {
+            return Err(DomainError::ShuttingDown.into());
+        }
+        let (import_options, file_name, size, reimport, md5) =
+            Self::validate_prepare(&md5, params)?;
+        let chunk_size = chunk_size.unwrap_or(4 * 1024 * 1024).clamp(1, 16 * 1024 * 1024);
+        let upload_id = Uuid::new_v4().simple().to_string();
+        let temp_path = self
+            .state
+            .paths
+            .tmp_dir
+            .join(format!("upload-{upload_id}.part"));
+        fs::write(&temp_path, b"").context("cannot create temporary upload")?;
+        let now = Instant::now();
+        let expires_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .checked_add(GRANT_LIFETIME)
+            .context("upload expiration is out of range")?
+            .as_secs();
+        let mut chunked = self.chunked.lock().expect("chunked uploads lock poisoned");
+        chunked.retain(|_, upload| upload.deadline > now);
+        chunked.insert(
+            upload_id.clone(),
+            ChunkUpload {
+                md5: md5.clone(),
+                file_name: file_name.clone(),
+                size,
+                import_options,
+                reimport,
+                temp_path: temp_path.clone(),
+                received: 0,
+                deadline: now + GRANT_LIFETIME,
+            },
+        );
+        Ok((
+            format!("Upload session {upload_id} for {file_name} ({size} bytes)"),
+            json!({
+                "uploadId": upload_id,
+                "chunkSize": chunk_size,
+                "size": size,
+                "expiresAt": expires_at,
+                "md5": md5,
+            }),
+        ))
+    }
+
+    /// Appends one base64-encoded chunk at `offset` (`ghidra_upload chunk`).
+    pub fn chunk(
+        &self,
+        upload_id: &str,
+        offset: u64,
+        data: &str,
+    ) -> Result<(String, Value)> {
+        if self.state.is_shutting_down() {
+            return Err(DomainError::ShuttingDown.into());
+        }
+        let bytes = decode_base64(data)?;
+        if bytes.is_empty() {
+            return Err(DomainError::invalid_argument("data", "chunk data must not be empty").into());
+        }
+        let now = Instant::now();
+        let mut chunked = self.chunked.lock().expect("chunked uploads lock poisoned");
+        let Some(upload) = chunked.get(upload_id) else {
+            return Err(DomainError::missing_target(
+                upload_id,
+                format!("unknown upload session: {upload_id}"),
+            )
+            .into());
+        };
+        if upload.deadline <= now {
+            let removed = chunked.remove(upload_id);
+            if let Some(removed) = removed {
+                let _ = fs::remove_file(&removed.temp_path);
+            }
+            return Err(DomainError::missing_target(
+                upload_id,
+                format!("upload session expired: {upload_id}"),
+            )
+            .into());
+        }
+        if offset != upload.received {
+            return Err(DomainError::invalid_argument(
+                "offset",
+                format!("expected offset {}, got {offset}", upload.received),
+            )
+            .into());
+        }
+        let new_total = upload.received.saturating_add(bytes.len() as u64);
+        if new_total > upload.size {
+            return Err(DomainError::invalid_argument(
+                "data",
+                "chunk exceeds the declared upload size",
+            )
+            .into());
+        }
+        if let Err(error) = append_chunk(&upload.temp_path, &bytes) {
+            return Err(error);
+        }
+        let upload = chunked.get_mut(upload_id).expect("upload session was removed");
+        upload.received = new_total;
+        let received = upload.received;
+        let size = upload.size;
+        Ok((
+            format!("Received {received}/{size} bytes for upload {upload_id}"),
+            json!({
+                "uploadId": upload_id,
+                "received": received,
+                "size": size,
+                "complete": received == size,
+            }),
+        ))
+    }
+
+    /// Verifies and finalizes a chunked upload, then opens its session.
+    pub async fn commit(&self, upload_id: &str) -> Result<(String, Value)> {
+        if self.state.is_shutting_down() {
+            return Err(DomainError::ShuttingDown.into());
+        }
+        let upload = {
+            let mut chunked = self.chunked.lock().expect("chunked uploads lock poisoned");
+            let Some(upload) = chunked.get(upload_id) else {
+                return Err(DomainError::missing_target(
+                    upload_id,
+                    format!("unknown upload session: {upload_id}"),
+                )
+                .into());
+            };
+            if upload.received != upload.size {
+                return Err(DomainError::invalid_argument(
+                    "uploadId",
+                    format!(
+                        "upload is incomplete: received {} of {} bytes",
+                        upload.received, upload.size
+                    ),
+                )
+                .into());
+            }
+            let upload = chunked.remove(upload_id).expect("upload session was removed");
+            upload
+        };
+        let verify_path = upload.temp_path.clone();
+        let bytes = tokio::task::spawn_blocking(move || fs::read(verify_path))
+            .await
+            .context("upload verification task panicked")?
+            .context("cannot read temporary upload")?;
+        let mut digest = md5::Context::new();
+        digest.consume(&bytes);
+        let actual_md5 = format!("{:x}", digest.finalize());
+        if actual_md5 != upload.md5 {
+            let _ = fs::remove_file(&upload.temp_path);
+            return Err(DomainError::invalid_argument(
+                "md5",
+                format!("upload MD5 does not match the declared digest: {actual_md5}"),
+            )
+            .into());
+        }
+        let paths = self.state.paths.clone();
+        let temp_path = upload.temp_path.clone();
+        let md5 = upload.md5.clone();
+        let file_name = upload.file_name.clone();
+        let import_options = upload.import_options.clone();
+        let reimport = upload.reimport;
+        let persisted = tokio::task::spawn_blocking(move || {
+            let result = persist_binary_with_options(
+                &paths,
+                &temp_path,
+                &md5,
+                &file_name,
+                &import_options,
+                reimport,
+            );
+            let _ = fs::remove_file(&temp_path);
+            result
+        })
+        .await
+        .context("binary persistence task panicked")?
+        .map_err(|err| anyhow::anyhow!("cannot persist uploaded binary: {err:#}"))?;
+        let _ = persisted;
+        let open_options = OpenOptions {
+            import: upload.import_options,
+            reimport: upload.reimport,
+            program_name: None,
+            server_credentials: None,
+        };
+        let (_, result) = crate::session::open_with_options(
+            &self.state,
+            Some(upload.md5.clone()),
+            None,
+            open_options,
+            None,
+        )
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "binary was saved, but the session failed to open; retry session.open with MD5: {err:#}"
+            )
+        })?;
+        Ok((
+            format!("Uploaded {} ({})", upload.file_name, upload.md5),
+            result,
+        ))
+    }
+
+    /// Cancels a chunked upload and removes its temporary bytes.
+    pub fn cancel(&self, upload_id: &str) -> Result<(String, Value)> {
+        let upload = self
+            .chunked
+            .lock()
+            .expect("chunked uploads lock poisoned")
+            .remove(upload_id)
+            .ok_or_else(|| {
+                DomainError::missing_target(upload_id, format!("unknown upload session: {upload_id}"))
+            })?;
+        let _ = fs::remove_file(&upload.temp_path);
+        Ok((
+            format!("Cancelled upload {upload_id}"),
+            json!({ "uploadId": upload_id, "cancelled": true }),
         ))
     }
 
@@ -416,6 +695,64 @@ async fn drain(stream: &mut BodyDataStream) {
         }
     };
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, discard).await;
+}
+
+fn append_chunk(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .context("cannot open temporary upload")?;
+    file.write_all(bytes).context("cannot write upload chunk")?;
+    file.sync_data().context("cannot sync upload chunk")?;
+    Ok(())
+}
+
+/// Decodes standard base64 (RFC 4648) without pulling in a new dependency.
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(DomainError::invalid_argument("data", "data must be non-empty base64").into());
+    }
+    let value = |byte: u8| -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    let mut padding = 0usize;
+    for &byte in &cleaned {
+        if byte == b'=' {
+            padding += 1;
+            continue;
+        }
+        if padding > 0 {
+            return Err(DomainError::invalid_argument("data", "invalid base64 padding").into());
+        }
+        let Some(six) = value(byte) else {
+            return Err(DomainError::invalid_argument("data", "invalid base64 character").into());
+        };
+        buffer = (buffer << 6) | u32::from(six);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    if padding > 2 {
+        return Err(DomainError::invalid_argument("data", "invalid base64 padding").into());
+    }
+    Ok(out)
 }
 
 /// The result of the upload handler.

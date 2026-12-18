@@ -20,7 +20,8 @@ use handlers::{
     debug_memory_read, debug_modules_list, debug_registers_list, debug_session_attach,
     debug_session_close, debug_session_get, debug_session_launch, debug_session_list,
     debug_stack_get, debug_trace_events, diff_capabilities, diff_programs, bsim_capabilities,
-    vt_capabilities, open_session, shutdown_daemon,
+    vt_capabilities, open_session, shutdown_daemon, upload_begin, upload_cancel, upload_chunk,
+    upload_commit,
     start_analysis, vt_apply_match, vt_create_session, vt_delete_session, vt_get_session,
     vt_list_matches, vt_list_sessions, vt_review_match,
 };
@@ -173,6 +174,46 @@ fn bsim_compare_schema() -> Value {
             "targetEntry": { "type": "string", "minLength": 1 }
         },
         "required": ["sourceMd5", "sourceEntry", "targetMd5", "targetEntry"],
+        "additionalProperties": false
+    })
+}
+
+fn upload_chunk_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "uploadId": { "type": "string", "minLength": 1 },
+            "offset": { "type": "integer", "minimum": 0 },
+            "data": { "type": "string", "minLength": 1 }
+        },
+        "required": ["uploadId", "offset", "data"],
+        "additionalProperties": false
+    })
+}
+
+fn upload_id_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "uploadId": { "type": "string", "minLength": 1 } },
+        "required": ["uploadId"],
+        "additionalProperties": false
+    })
+}
+
+fn upload_begin_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "fileName": { "type": "string", "minLength": 1 },
+            "size": { "type": "integer", "minimum": 1 },
+            "processor": { "type": "string" },
+            "compilerSpec": { "type": "string" },
+            "loader": { "type": "string" },
+            "baseAddress": { "type": "string" },
+            "reimport": { "type": "boolean", "default": false },
+            "chunkSize": { "type": "integer", "minimum": 1, "maximum": 16777216 }
+        },
+        "required": ["fileName", "size"],
         "additionalProperties": false
     })
 }
@@ -590,6 +631,42 @@ pub(super) const LOCAL_OPERATIONS: &[LocalOperation] = &[
                 session::delete(&daemon.state, &md5).await
             })
         },
+    },
+    LocalOperation {
+        domain: "upload",
+        name: "begin",
+        description: "Begin a chunked MCP upload for clients that cannot POST raw bytes. Returns uploadId, chunkSize and expiration; send chunks with upload.chunk, then commit.",
+        schema: upload_begin_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: false, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(upload_begin(daemon, request)),
+    },
+    LocalOperation {
+        domain: "upload",
+        name: "chunk",
+        description: "Append one base64-encoded chunk at an exact offset to a chunked upload.",
+        schema: upload_chunk_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: false, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(upload_chunk(daemon, request)),
+    },
+    LocalOperation {
+        domain: "upload",
+        name: "commit",
+        description: "Verify MD5/size of a completed chunked upload, persist the binary and open its session.",
+        schema: upload_id_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: false, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(upload_commit(daemon, request)),
+    },
+    LocalOperation {
+        domain: "upload",
+        name: "cancel",
+        description: "Cancel a chunked upload and delete its temporary bytes.",
+        schema: upload_id_schema,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: false, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(upload_cancel(daemon, request)),
     },
     LocalOperation {
         domain: "upload",
