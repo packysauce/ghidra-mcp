@@ -126,6 +126,11 @@ pub async fn checkpoint_create(
         message: format!("checkpoint creation task failed: {err}"),
     })??;
 
+    state.push_event(
+        "checkpoint.created",
+        Some(&md5),
+        json!({ "checkpoint": created.checkpoint, "saved": saved_live }),
+    );
     Ok((
         format!(
             "Created checkpoint {} for session {md5}",

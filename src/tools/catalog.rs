@@ -40,6 +40,7 @@ const DOMAINS: &[(&str, &str)] = &[
         "to send a binary from a remote client to the daemon",
     ),
     ("job", "to examine background jobs and to wait for them"),
+    ("event", "to long-poll daemon and program change events"),
     ("daemon", "to examine the shared daemon and to stop it"),
     ("bridge", "for the Ghidra bridge of a session"),
     ("program", "for program data"),
@@ -61,6 +62,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("script", "for script discovery, source, and execution"),
     ("bookmark", "for program bookmarks"),
     ("search", "for server-side program text, instruction, and memory search"),
+    ("transaction", "for explicit transactions and change ids"),
     ("batch", "for batch data"),
 ];
 

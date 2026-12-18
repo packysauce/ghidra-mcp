@@ -74,6 +74,7 @@ fn bridge_domains_match_the_bridge_mcp_server() {
         local,
         BTreeSet::from([
             "ghidra_daemon",
+            "ghidra_event",
             "ghidra_job",
             "ghidra_session",
             "ghidra_upload"
@@ -87,7 +88,7 @@ fn bridge_domains_match_the_bridge_mcp_server() {
 fn tool_definitions_have_routes_and_annotations() {
     let tools = tool_definitions();
     assert_eq!(tools[0]["name"], "ghidra_help");
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 25);
     let tool = |name: &str| {
         tools
             .iter()
@@ -208,7 +209,7 @@ fn session_md5_is_never_a_parameter() {
 #[test]
 fn public_tool_contract_is_gemini_compatible() {
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 25);
     for tool in &tools {
         let name = tool["name"].as_str().expect("tool name");
         assert!(valid_function_name(name), "tool name {name}");
@@ -440,7 +441,7 @@ fn prepare_refuses_invalid_calls() {
 fn help_has_three_levels() {
     let (_, domains) = help::run(Map::new()).expect("domains");
     let domains = domains["domains"].as_array().expect("domain list");
-    assert_eq!(domains.len(), 22);
+    assert_eq!(domains.len(), 24);
     assert_eq!(domains[0], "ghidra_session");
 
     let (_, memory) = help::run(object(json!({ "domain": "memory" }))).expect("operations");
@@ -557,6 +558,100 @@ async fn job_list_and_daemon_status_show_jobs() {
     let (_, status) = call("ghidra_daemon", "status").await.unwrap();
     assert_eq!(status["daemon"]["pid"], std::process::id());
     assert_eq!(status["jobs"][0]["id"], job.id);
+}
+
+
+/// Makes sure `ghidra_event poll` filters, pages by cursor, and long-polls.
+#[tokio::test]
+async fn event_poll_filters_and_long_polls() {
+    let root = tempfile::tempdir().unwrap();
+    let daemon = test_daemon(root.path());
+    let first = daemon
+        .state
+        .push_event("program.changed", Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), json!({ "method": "symbol.create" }));
+    let second = daemon
+        .state
+        .push_event("job.progress", Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), json!({ "state": "running" }));
+
+    let poll = |params: Value, md5: Option<&'static str>| {
+        let mut args = object(json!({ "operation": "poll", "params": params }));
+        if let Some(md5) = md5 {
+            args.insert("md5".into(), json!(md5));
+        }
+        super::call(&daemon, "ghidra_event", args)
+    };
+
+    let (_, immediate) = poll(json!({ "since": 0, "timeoutMs": 0 }), None)
+        .await
+        .expect("immediate poll");
+    let events = immediate["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["seq"], json!(first));
+    assert_eq!(events[0]["kind"], "program.changed");
+    assert_eq!(events[0]["md5"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(events[1]["seq"], json!(second));
+    assert_eq!(immediate["next"], json!(second));
+
+    let (_, empty) = poll(json!({ "since": second }), None).await.expect("empty poll");
+    assert_eq!(empty["events"], json!([]));
+    assert_eq!(empty["next"], json!(second));
+
+    let (_, filtered) = poll(json!({ "since": first, "types": ["job.progress"] }), None)
+        .await
+        .expect("kind filter");
+    let events = filtered["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "job.progress");
+
+    let (_, scoped) = poll(json!({ "since": 0 }), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        .await
+        .expect("md5 filter");
+    let events = scoped["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["md5"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    let state = daemon.state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        state.push_event("session.closed", Some("cccccccccccccccccccccccccccccccc"), json!({ "status": "closed" }));
+    });
+    let (_, waited) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        poll(json!({ "since": second, "timeoutMs": 1000 }), None),
+    )
+    .await
+    .expect("long poll does not hang")
+    .expect("long poll result");
+    let events = waited["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "session.closed");
+    assert_eq!(events[0]["md5"], "cccccccccccccccccccccccccccccccc");
+    assert!(events[0]["seq"].as_u64().unwrap() > second);
+
+    let (_, timed_out) = poll(json!({ "since": 99, "timeoutMs": 10 }), None)
+        .await
+        .expect("empty long poll");
+    assert_eq!(timed_out["events"], json!([]));
+    assert_eq!(timed_out["next"], json!(99));
+
+    // Session lifecycle transitions are visible as stale/closed events.
+    let md5 = "dddddddddddddddddddddddddddddddd";
+    let record = crate::model::SessionRecord::launching(md5.into(), "bin".into(), "t".into());
+    daemon.state.put_session(&record).unwrap();
+    daemon.state.update_session(md5, |session| session.mark_ready()).unwrap();
+    daemon.state.update_session(md5, |session| session.mark_disconnected()).unwrap();
+    let (_, stale) = poll(json!({ "since": 0 }), Some(md5)).await.expect("stale poll");
+    let events = stale["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "session.stale");
+    assert_eq!(events[0]["data"]["stale"], json!(false));
+    let cursor = stale["next"].as_u64().unwrap();
+    daemon.state.update_session(md5, |session| session.mark_closed(false)).unwrap();
+    let (_, closed) = poll(json!({ "since": cursor }), Some(md5)).await.expect("close poll");
+    let events = closed["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "session.closed");
+    assert_eq!(events[0]["data"]["status"], "closed");
 }
 
 /// Makes sure that `ghidra_daemon shutdown` refuses live work without `force`.

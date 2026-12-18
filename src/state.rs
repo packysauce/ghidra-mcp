@@ -18,19 +18,20 @@
 
 use crate::config::McpConfig;
 use crate::error::DomainError;
-use crate::model::{JobRecord, JobStatus, RpcEnvelope, RpcError, SessionRecord};
+use crate::model::{JobRecord, JobStatus, RpcEnvelope, RpcError, SessionRecord, SessionStatus};
 use crate::paths::{atomic_write, McpPaths};
 use crate::process::ManagedChild;
 use crate::project::normalize_md5;
 use anyhow::Result;
 use axum::extract::ws::Message;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -85,6 +86,25 @@ impl SessionEntry {
     }
 }
 
+/// One daemon or bridge event in the long-poll event stream (B6).
+#[derive(Clone, Debug, Serialize)]
+pub struct EventRecord {
+    /// Monotonic event sequence number (starting at 1).
+    pub seq: u64,
+    /// Event kind, e.g. `program.changed`, `job.progress`, `session.closed`.
+    pub kind: String,
+    /// The session the event belongs to, when it names one.
+    #[serde(rename = "md5", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Milliseconds since the Unix epoch.
+    pub timestamp_ms: u128,
+    /// Event-specific payload.
+    pub data: Value,
+}
+
+/// Maximum number of events retained for polling.
+const MAX_EVENTS: usize = 512;
+
 /// Maximum number of finished job records kept in memory.
 const MAX_FINISHED_JOBS: usize = 100;
 /// Time to live for finished jobs before eviction.
@@ -130,6 +150,10 @@ pub struct McpState {
     sessions: Mutex<HashMap<String, SessionEntry>>,
     /// All jobs since the start of the daemon, with the job ID as key.
     jobs: Mutex<HashMap<String, JobEntry>>,
+    /// Retained daemon/bridge events for `ghidra_event poll`.
+    events: Mutex<Vec<EventRecord>>,
+    /// Next event sequence number.
+    next_event_seq: AtomicU64,
 }
 
 impl McpState {
@@ -149,6 +173,8 @@ impl McpState {
             shutting_down: AtomicBool::new(false),
             sessions: Mutex::new(sessions),
             jobs: Mutex::default(),
+            events: Mutex::default(),
+            next_event_seq: AtomicU64::new(1),
         }))
     }
 
@@ -237,11 +263,104 @@ impl McpState {
     ///
     /// Fails for an unknown session, or if the daemon cannot write the snapshot.
     pub fn update_session(&self, md5: &str, mutate: impl FnOnce(&mut SessionRecord)) -> Result<()> {
-        let record = self.with_entry(md5, |entry| {
+        let (before_status, record) = self.with_entry(md5, |entry| {
+            let before = entry.record.status;
             mutate(&mut entry.record);
-            entry.record.clone()
+            (before, entry.record.clone())
         })?;
-        self.write_session(&record)
+        let result = self.write_session(&record);
+        if before_status != record.status {
+            let status = record.status;
+            if matches!(status, SessionStatus::Closed | SessionStatus::Killed) {
+                self.push_event(
+                    "session.closed",
+                    Some(md5),
+                    serde_json::json!({ "status": status, "reason": record.last_error }),
+                );
+            } else if matches!(
+                status,
+                SessionStatus::Stale | SessionStatus::Disconnected | SessionStatus::Error
+            ) {
+                self.push_event(
+                    "session.stale",
+                    Some(md5),
+                    serde_json::json!({
+                        "status": status,
+                        "reason": record.last_error,
+                        "stale": status == SessionStatus::Stale,
+                    }),
+                );
+            }
+        }
+        result
+    }
+
+    /// Appends an event and wakes long-poll waiters.
+    pub fn push_event(&self, kind: &str, md5: Option<&str>, data: Value) -> u64 {
+        let seq = self.next_event_seq.fetch_add(1, Ordering::SeqCst);
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or_default();
+        let event = EventRecord {
+            seq,
+            kind: kind.to_string(),
+            session_id: md5.map(str::to_string),
+            timestamp_ms,
+            data,
+        };
+        let mut events = self.events.lock().expect("event state lock poisoned");
+        events.push(event);
+        while events.len() > MAX_EVENTS {
+            events.remove(0);
+        }
+        drop(events);
+        self.notify.notify_waiters();
+        seq
+    }
+
+    /// Returns events with `seq > since`, optionally filtered by kind and session.
+    pub fn events_since(
+        &self,
+        since: u64,
+        kinds: Option<&[String]>,
+        md5: Option<&str>,
+    ) -> Vec<EventRecord> {
+        let events = self.events.lock().expect("event state lock poisoned");
+        events
+            .iter()
+            .filter(|event| event.seq > since)
+            .filter(|event| {
+                kinds
+                    .map(|kinds| kinds.is_empty() || kinds.iter().any(|kind| kind == &event.kind))
+                    .unwrap_or(true)
+            })
+            .filter(|event| md5.map(|md5| event.session_id.as_deref() == Some(md5)).unwrap_or(true))
+            .cloned()
+            .collect()
+    }
+
+    /// Long-polls for events with `seq > since` until one arrives or the timeout expires.
+    pub async fn poll_events(
+        &self,
+        since: u64,
+        kinds: Option<&[String]>,
+        md5: Option<&str>,
+        timeout: Duration,
+    ) -> Vec<EventRecord> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let events = self.events_since(since, kinds, md5);
+            if !events.is_empty() || timeout.is_zero() {
+                return events;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.events_since(since, kinds, md5);
+            }
+        }
     }
 
     /// Saves the snapshot of a record and wakes the waiters.
@@ -581,7 +700,16 @@ impl McpState {
         let mut map = self.job_map();
         Self::prune_jobs(&mut map);
         map.insert(job.id.clone(), JobEntry::new(job.clone()));
-        self.notify.notify_waiters();
+        drop(map);
+        self.push_event(
+            "job.progress",
+            job.session_id.as_deref(),
+            serde_json::json!({
+                "state": "running",
+                "job_id": job.id,
+                "kind": job.kind,
+            }),
+        );
         job
     }
 
@@ -636,8 +764,29 @@ impl McpState {
                 entry.finished_at = Some(Instant::now());
             }
         }
+        let finished = map.get(job_id).map(|entry| entry.record.clone());
         Self::prune_jobs(&mut map);
-        self.notify.notify_waiters();
+        drop(map);
+        if let Some(record) = finished {
+            let state = match record.status {
+                JobStatus::Completed => "completed",
+                JobStatus::Failed => "failed",
+                JobStatus::Running => "running",
+            };
+            let data = serde_json::json!({
+                "state": state,
+                "job_id": record.id,
+                "kind": record.kind,
+                "status": record.status,
+                "error": record.error,
+            });
+            self.push_event("job.progress", record.session_id.as_deref(), data.clone());
+            if record.kind.contains("analysis") {
+                self.push_event("analysis.progress", record.session_id.as_deref(), data);
+            }
+        } else {
+            self.notify.notify_waiters();
+        }
     }
 
     /// Fails a job that runs with an explicit domain error.
@@ -671,11 +820,28 @@ impl McpState {
     /// also records the error.
     pub fn set_job_progress(&self, job_id: &str, progress: Option<Value>, error: Option<String>) {
         self.update_job(job_id, |job| {
-            job.progress = progress;
+            job.progress = progress.clone();
             if error.is_some() {
-                job.error = error;
+                job.error = error.clone();
             }
         });
+        if let Ok(job) = self.job(job_id) {
+            let kind = if job.kind.contains("analysis") {
+                "analysis.progress"
+            } else {
+                "job.progress"
+            };
+            self.push_event(
+                kind,
+                job.session_id.as_deref(),
+                serde_json::json!({
+                    "job_id": job.id,
+                    "kind": job.kind,
+                    "progress": progress,
+                    "error": error,
+                }),
+            );
+        }
     }
 
     /// Returns the current record of a job. If `wait` has a value, it first waits
@@ -801,6 +967,8 @@ fn test_state_with_options(
         shutting_down: AtomicBool::new(false),
         sessions: Mutex::default(),
         jobs: Mutex::default(),
+        events: Mutex::default(),
+        next_event_seq: AtomicU64::new(1),
     })
 }
 

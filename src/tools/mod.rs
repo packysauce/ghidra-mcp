@@ -175,11 +175,51 @@ pub async fn call(daemon: &Daemon, tool: &str, arguments: Map<String, Value>) ->
         Route::Bridge(method) => {
             let md5 = request.session();
             let response = session::call(&daemon.state, &md5, method, request.params).await?;
+            emit_bridge_events(&daemon.state, &md5, method);
             let mut body = Map::new();
             body.insert("response".to_string(), response.into_value());
             Ok((format!("{} completed", request.label), Value::Object(body)))
         }
     }
+}
+
+/// Records the events of a successful mutating bridge method (B6).
+fn emit_bridge_events(state: &McpState, md5: &str, method: &str) {
+    let read_only = crate::bridge::methods()
+        .get(method)
+        .and_then(|contract| contract.get("effects"))
+        .and_then(|effects| effects.get("read_only"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if read_only {
+        return;
+    }
+    let data = serde_json::json!({ "method": method });
+    if method == "program.save" {
+        state.push_event("session.saved", Some(md5), data.clone());
+    }
+    if method.starts_with("analysis.") {
+        state.push_event("analysis.progress", Some(md5), data.clone());
+    }
+    if method.starts_with("function.") || method.starts_with("function_") {
+        state.push_event("function.updated", Some(md5), data.clone());
+    }
+    let listing_method = method.starts_with("symbol.")
+        || method.starts_with("namespace.")
+        || method.starts_with("comment.")
+        || method.starts_with("reference.")
+        || method.starts_with("data_type.")
+        || method.starts_with("memory.")
+        || method.starts_with("memory_block.")
+        || method.starts_with("code_unit")
+        || method.starts_with("data_unit")
+        || method.starts_with("instruction")
+        || method.starts_with("flow_override")
+        || method.starts_with("bookmark.");
+    if listing_method {
+        state.push_event("listing.changed", Some(md5), data.clone());
+    }
+    state.push_event("program.changed", Some(md5), data);
 }
 
 /// Finds the operation of a domain tool call and validates its arguments.

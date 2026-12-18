@@ -606,6 +606,72 @@ pub(super) const LOCAL_OPERATIONS: &[LocalOperation] = &[
         basis: Basis::Extends("analysis.start"),
         run: |daemon, request| Box::pin(start_analysis(daemon, request)),
     },
+    LocalOperation {
+        domain: "event",
+        name: "poll",
+        description: concat!(
+            "Long-poll daemon and bridge events after a cursor. Set timeoutMs to wait ",
+            "up to 60000 ms for the next event; 0 returns immediately. Pass next from the ",
+            "previous reply as since. Filter by event types and/or md5."
+        ),
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "since": { "type": "integer", "minimum": 0, "default": 0 },
+                    "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 60000,
+                        "default": 0
+                    },
+                    "types": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "maxItems": 32
+                    }
+                },
+                "additionalProperties": false
+            })
+        },
+        md5: Md5Rule::Optional,
+        basis: Basis::Own(READ),
+        run: |daemon, request| {
+            Box::pin(async move {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct EventPollArgs {
+                    #[serde(default)]
+                    since: u64,
+                    #[serde(default, rename = "timeoutMs")]
+                    timeout_ms: u64,
+                    #[serde(default)]
+                    types: Option<Vec<String>>,
+                }
+                let EventPollArgs {
+                    since,
+                    timeout_ms,
+                    types,
+                } = parse(&request.label, request.params)?;
+                let timeout = Duration::from_millis(timeout_ms.min(60_000));
+                let events = daemon
+                    .state
+                    .poll_events(
+                        since,
+                        types.as_deref(),
+                        request.md5.as_deref(),
+                        timeout,
+                    )
+                    .await;
+                let next = events.last().map(|event| event.seq).unwrap_or(since);
+                Ok((
+                    format!("Polled {} event(s)", events.len()),
+                    json!({ "events": events, "next": next }),
+                ))
+            })
+        },
+    },
+
 ];
 
 /// Returns the `timeoutMs` parameter, or `default` if it has no value.
