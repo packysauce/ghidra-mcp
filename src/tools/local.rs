@@ -15,7 +15,11 @@ use std::time::Duration;
 
 mod handlers;
 use handlers::{
-    attach_session, cancel_job, daemon_status, open_session, shutdown_daemon, start_analysis,
+    attach_session, cancel_job, daemon_status, debug_breakpoint_delete, debug_breakpoint_list,
+    debug_breakpoint_set, debug_capabilities, debug_execution_continue, debug_execution_step,
+    debug_memory_read, debug_modules_list, debug_registers_list, debug_session_attach,
+    debug_session_close, debug_session_get, debug_session_launch, debug_session_list,
+    debug_stack_get, debug_trace_events, open_session, shutdown_daemon, start_analysis,
 };
 
 /// An operation that the daemon runs.
@@ -69,6 +73,78 @@ const READ: Effects = Effects {
 /// Returns the schema of `params` without parameters.
 fn no_params() -> Value {
     json!({ "type": "object", "properties": {}, "additionalProperties": false })
+}
+
+fn debug_launch_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "target": { "type": "string", "maxLength": 512 }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn debug_session_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 }
+        },
+        "required": ["sessionId"],
+        "additionalProperties": false
+    })
+}
+
+fn debug_breakpoint_set_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 },
+            "address": { "type": "string", "minLength": 1 },
+            "enabled": { "type": "boolean", "default": true }
+        },
+        "required": ["sessionId", "address"],
+        "additionalProperties": false
+    })
+}
+
+fn debug_breakpoint_delete_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 },
+            "breakpointId": { "type": "string", "minLength": 1 }
+        },
+        "required": ["sessionId", "breakpointId"],
+        "additionalProperties": false
+    })
+}
+
+fn debug_memory_read_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 },
+            "address": { "type": "string", "minLength": 1 },
+            "length": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 16 }
+        },
+        "required": ["sessionId", "address"],
+        "additionalProperties": false
+    })
+}
+
+fn debug_trace_events_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string", "minLength": 1 },
+            "since": { "type": "integer", "minimum": 0, "default": 0 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200 }
+        },
+        "required": ["sessionId"],
+        "additionalProperties": false
+    })
 }
 
 /// All local operations, in the sequence of `ghidra_help`.
@@ -561,6 +637,150 @@ pub(super) const LOCAL_OPERATIONS: &[LocalOperation] = &[
             requires_transaction: false,
         }),
         run: |daemon, request| Box::pin(cancel_job(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "capabilities",
+        description: "Report debugger/trace proof capability (daemon-local B14 proof).",
+        schema: no_params,
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_capabilities(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "session.launch",
+        description: "Create a debug/trace proof session over the loaded program at its entry function.",
+        schema: debug_launch_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_session_launch(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "session.attach",
+        description: "Attach a debug/trace proof session to the loaded program.",
+        schema: debug_launch_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_session_attach(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "session.list",
+        description: "List debug/trace proof sessions for the program.",
+        schema: no_params,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_session_list(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "session.get",
+        description: "Get one debug/trace proof session.",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_session_get(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "session.close",
+        description: "Close a debug/trace proof session.",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_session_close(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "breakpoint.set",
+        description: "Set a breakpoint in a debug session.",
+        schema: debug_breakpoint_set_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_breakpoint_set(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "breakpoint.delete",
+        description: "Delete a breakpoint by id.",
+        schema: debug_breakpoint_delete_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_breakpoint_delete(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "breakpoint.list",
+        description: "List breakpoints in a debug session.",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_breakpoint_list(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "execution.step",
+        description: "Step one instruction in a debug session.",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_execution_step(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "execution.continue",
+        description: "Continue until the next enabled breakpoint, exit, or the proof step limit.",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: false, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_execution_continue(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "registers.list",
+        description: "List registers for a debug session (PC/SP/thread in the static proof).",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_registers_list(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "stack.get",
+        description: "Get stack frames for a debug session.",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_stack_get(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "modules.list",
+        description: "List modules for a debug session.",
+        schema: debug_session_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_modules_list(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "memory.read",
+        description: "Read memory for a debug session through the bridge.",
+        schema: debug_memory_read_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_memory_read(daemon, request)),
+    },
+    LocalOperation {
+        domain: "debugger",
+        name: "trace.events",
+        description: "Poll debugger trace events for a debug session (B6 event ring, debugger.event).",
+        schema: debug_trace_events_schema,
+        md5: Md5Rule::Required,
+        basis: Basis::Own(Effects { read_only: true, mutates_program: false, destructive: false, idempotent: true, allowed_during_analysis: true, requires_transaction: false }),
+        run: |daemon, request| Box::pin(debug_trace_events(daemon, request)),
     },
     LocalOperation {
         domain: "job",

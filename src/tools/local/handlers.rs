@@ -10,8 +10,9 @@ use super::{
 use crate::error::DomainError;
 use crate::import::{is_gpr_path, OpenOptions};
 use crate::model::{job_kind, JobStatus, SessionRecord};
-use crate::{analysis, session};
+use crate::{analysis, debug, session};
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -279,5 +280,270 @@ pub(super) async fn cancel_job(daemon: &Daemon, request: Request) -> Result<Outp
     Ok((
         format!("Requested cancellation of job {}", args.job_id),
         json!({ "job": cancelled }),
+    ))
+}
+#[derive(Deserialize)]
+struct DebugSessionArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+struct DebugLaunchArgs {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DebugBreakpointSetArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    address: String,
+    #[serde(default = "default_debug_enabled")]
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct DebugBreakpointDeleteArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(rename = "breakpointId")]
+    breakpoint_id: String,
+}
+
+#[derive(Deserialize)]
+struct DebugMemoryReadArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    address: String,
+    #[serde(default = "default_debug_length")]
+    length: u32,
+}
+
+fn default_debug_enabled() -> bool {
+    true
+}
+
+fn default_debug_length() -> u32 {
+    16
+}
+
+#[derive(Deserialize)]
+struct DebugTraceArgs {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(default)]
+    since: u64,
+    #[serde(default = "default_debug_limit")]
+    limit: usize,
+}
+
+fn default_debug_limit() -> usize {
+    200
+}
+
+pub(super) async fn debug_capabilities(_daemon: &Daemon, _request: Request) -> Result<Output> {
+    Ok((
+        "Debugger/trace proof available".to_string(),
+        json!({
+            "available": true,
+            "mode": "static-program-proof",
+            "features": [
+                "launch", "attach", "step", "continue", "breakpoints",
+                "registers", "stack", "modules", "memory", "trace-events"
+            ],
+        }),
+    ))
+}
+
+pub(super) async fn debug_session_launch(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugLaunchArgs = parse(&request.label, request.params)?;
+    let session = debug::launch(&daemon.state, &md5, args.target, false).await?;
+    Ok((
+        format!("Launched debug session {}", session.id),
+        json!({ "session": session }),
+    ))
+}
+
+pub(super) async fn debug_session_attach(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugLaunchArgs = parse(&request.label, request.params)?;
+    let session = debug::launch(&daemon.state, &md5, args.target, true).await?;
+    Ok((
+        format!("Attached debug session {}", session.id),
+        json!({ "session": session }),
+    ))
+}
+
+pub(super) async fn debug_session_list(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let sessions = daemon.state.debug_sessions(&md5);
+    Ok((
+        format!("Found {} debug session(s)", sessions.len()),
+        json!({ "sessions": sessions }),
+    ))
+}
+
+pub(super) async fn debug_session_get(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.debug_session(&args.session_id)?;
+    Ok((
+        format!("Fetched debug session {}", session.id),
+        json!({ "session": session }),
+    ))
+}
+
+pub(super) async fn debug_session_close(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.remove_debug_session(&args.session_id)?;
+    daemon.state.push_event(
+        "debugger.event",
+        Some(&md5),
+        json!({
+            "session_id": session.id,
+            "kind": "session",
+            "pc": session.pc,
+            "message": "debug session closed",
+        }),
+    );
+    Ok((
+        format!("Closed debug session {}", session.id),
+        json!({ "session": session, "closed": true }),
+    ))
+}
+
+pub(super) async fn debug_breakpoint_set(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugBreakpointSetArgs = parse(&request.label, request.params)?;
+    let breakpoint = debug::set_breakpoint(
+        &daemon.state,
+        &md5,
+        &args.session_id,
+        &args.address,
+        args.enabled,
+    )?;
+    Ok((
+        format!("Set breakpoint {}", breakpoint.id),
+        json!({ "breakpoint": breakpoint }),
+    ))
+}
+
+pub(super) async fn debug_breakpoint_delete(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugBreakpointDeleteArgs = parse(&request.label, request.params)?;
+    let deleted = debug::delete_breakpoint(
+        &daemon.state,
+        &md5,
+        &args.session_id,
+        &args.breakpoint_id,
+    )?;
+    Ok((
+        format!("Breakpoint {} deleted: {deleted}", args.breakpoint_id),
+        json!({ "deleted": deleted }),
+    ))
+}
+
+pub(super) async fn debug_breakpoint_list(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.debug_session(&args.session_id)?;
+    Ok((
+        format!("Found {} breakpoint(s)", session.breakpoints.len()),
+        json!({ "items": session.breakpoints }),
+    ))
+}
+
+pub(super) async fn debug_execution_step(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = debug::step_one(&daemon.state, &md5, &args.session_id).await?;
+    Ok((
+        format!("Stepped to {} ({})", session.pc, session.state),
+        json!({ "session": session }),
+    ))
+}
+
+pub(super) async fn debug_execution_continue(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = debug::continue_run(&daemon.state, &md5, &args.session_id).await?;
+    Ok((
+        format!("Stopped at {} ({})", session.pc, session.stop_reason),
+        json!({ "session": session }),
+    ))
+}
+
+pub(super) async fn debug_registers_list(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.debug_session(&args.session_id)?;
+    let items = debug::registers(&session);
+    Ok((
+        format!("Found {} register(s)", items.len()),
+        json!({ "items": items }),
+    ))
+}
+
+pub(super) async fn debug_stack_get(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.debug_session(&args.session_id)?;
+    let items = debug::stack(&session);
+    Ok((
+        format!("Found {} stack frame(s)", items.len()),
+        json!({ "items": items }),
+    ))
+}
+
+pub(super) async fn debug_modules_list(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: DebugSessionArgs = parse(&request.label, request.params)?;
+    let session = daemon.state.debug_session(&args.session_id)?;
+    let items = debug::modules(&session);
+    Ok((
+        format!("Found {} module(s)", items.len()),
+        json!({ "items": items }),
+    ))
+}
+
+pub(super) async fn debug_memory_read(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugMemoryReadArgs = parse(&request.label, request.params)?;
+    // Ensure the session exists and belongs to this program.
+    let session = daemon.state.debug_session(&args.session_id)?;
+    if session.md5 != md5 {
+        return Err(DomainError::missing_target(
+            "sessionId",
+            format!("debug session belongs to another program: {}", args.session_id),
+        )
+        .into());
+    }
+    let memory = debug::read_memory(&daemon.state, &md5, &args.address, args.length).await?;
+    Ok((
+        format!("Read {} bytes at {}", args.length, args.address),
+        json!({ "memory": memory }),
+    ))
+}
+
+pub(super) async fn debug_trace_events(daemon: &Daemon, request: Request) -> Result<Output> {
+    let md5 = request.session();
+    let args: DebugTraceArgs = parse(&request.label, request.params)?;
+    // Ensure the session exists and belongs to this program.
+    let session = daemon.state.debug_session(&args.session_id)?;
+    if session.md5 != md5 {
+        return Err(DomainError::missing_target(
+            "sessionId",
+            format!("debug session belongs to another program: {}", args.session_id),
+        )
+        .into());
+    }
+    let (events, next) = debug::trace_events(
+        &daemon.state,
+        &md5,
+        &args.session_id,
+        args.since,
+        args.limit,
+    );
+    Ok((
+        format!("Found {} debugger event(s)", events.len()),
+        json!({ "events": events, "next": next }),
     ))
 }

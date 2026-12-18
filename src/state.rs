@@ -18,6 +18,7 @@
 
 use crate::config::McpConfig;
 use crate::error::DomainError;
+use crate::debug::DebugSessionRecord;
 use crate::model::{JobRecord, JobStatus, RpcEnvelope, RpcError, SessionRecord, SessionStatus};
 use crate::paths::{atomic_write, McpPaths};
 use crate::process::ManagedChild;
@@ -154,6 +155,8 @@ pub struct McpState {
     events: Mutex<Vec<EventRecord>>,
     /// Next event sequence number.
     next_event_seq: AtomicU64,
+    /// B14 debugger/trace proof sessions, keyed by debug session id.
+    debug_sessions: Mutex<HashMap<String, DebugSessionRecord>>,
 }
 
 impl McpState {
@@ -175,6 +178,7 @@ impl McpState {
             jobs: Mutex::default(),
             events: Mutex::default(),
             next_event_seq: AtomicU64::new(1),
+            debug_sessions: Mutex::default(),
         }))
     }
 
@@ -317,6 +321,71 @@ impl McpState {
         drop(events);
         self.notify.notify_waiters();
         seq
+    }
+
+    /// Stores a debug/trace proof session.
+    pub fn put_debug_session(&self, record: DebugSessionRecord) {
+        self.debug_sessions
+            .lock()
+            .expect("debug state lock poisoned")
+            .insert(record.id.clone(), record);
+    }
+
+    /// Returns one debug session.
+    pub fn debug_session(&self, id: &str) -> Result<DebugSessionRecord> {
+        self.debug_sessions
+            .lock()
+            .expect("debug state lock poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                DomainError::missing_target(id, format!("unknown debug session: {id}")).into()
+            })
+    }
+
+    /// Returns the debug sessions of one program, newest first.
+    pub fn debug_sessions(&self, md5: &str) -> Vec<DebugSessionRecord> {
+        let mut sessions: Vec<DebugSessionRecord> = self
+            .debug_sessions
+            .lock()
+            .expect("debug state lock poisoned")
+            .values()
+            .filter(|record| record.md5 == md5)
+            .cloned()
+            .collect();
+        sessions.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| a.id.cmp(&b.id)));
+        sessions
+    }
+
+    /// Mutates one debug session and returns a copy.
+    pub fn update_debug_session(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut DebugSessionRecord),
+    ) -> Result<DebugSessionRecord> {
+        let mut map = self
+            .debug_sessions
+            .lock()
+            .expect("debug state lock poisoned");
+        let Some(record) = map.get_mut(id) else {
+            return Err(DomainError::missing_target(id, format!("unknown debug session: {id}")).into());
+        };
+        update(record);
+        let copy = record.clone();
+        drop(map);
+        self.notify.notify_waiters();
+        Ok(copy)
+    }
+
+    /// Removes one debug session.
+    pub fn remove_debug_session(&self, id: &str) -> Result<DebugSessionRecord> {
+        let mut map = self
+            .debug_sessions
+            .lock()
+            .expect("debug state lock poisoned");
+        map.remove(id).ok_or_else(|| {
+            DomainError::missing_target(id, format!("unknown debug session: {id}")).into()
+        })
     }
 
     /// Returns events with `seq > since`, optionally filtered by kind and session.
@@ -1015,6 +1084,7 @@ fn test_state_with_options(
         jobs: Mutex::default(),
         events: Mutex::default(),
         next_event_seq: AtomicU64::new(1),
+        debug_sessions: Mutex::default(),
     })
 }
 

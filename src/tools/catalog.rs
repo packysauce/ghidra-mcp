@@ -63,6 +63,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("bookmark", "for program bookmarks"),
     ("search", "for server-side program text, instruction, and memory search"),
     ("transaction", "for explicit transactions and change ids"),
+    ("debugger", "for debugger/trace proof sessions, breakpoints, registers, stack and trace events"),
     ("batch", "for batch data"),
 ];
 
