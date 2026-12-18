@@ -771,6 +771,7 @@ impl McpState {
             let state = match record.status {
                 JobStatus::Completed => "completed",
                 JobStatus::Failed => "failed",
+                JobStatus::Cancelled => "cancelled",
                 JobStatus::Running => "running",
             };
             let data = serde_json::json!({
@@ -787,6 +788,45 @@ impl McpState {
         } else {
             self.notify.notify_waiters();
         }
+    }
+
+    /// Marks a running job as cancelled and notifies waiters.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unknown job or a job that is not running.
+    pub fn cancel_job(&self, job_id: &str) -> Result<JobRecord> {
+        let mut map = self.job_map();
+        let Some(entry) = map.get_mut(job_id) else {
+            return Err(DomainError::missing_target(job_id, format!("unknown job: {job_id}")).into());
+        };
+        if entry.record.status != JobStatus::Running {
+            return Err(DomainError::invalid_argument(
+                "jobId",
+                format!("job is not running: {job_id}"),
+            )
+            .into());
+        }
+        entry.record.status = JobStatus::Cancelled;
+        entry.record.error = None;
+        entry.record.error_data = None;
+        entry.record.result = None;
+        entry.finished_at = Some(Instant::now());
+        let record = entry.record.clone();
+        Self::prune_jobs(&mut map);
+        drop(map);
+        let data = serde_json::json!({
+            "state": "cancelled",
+            "job_id": record.id,
+            "kind": record.kind,
+            "status": record.status,
+        });
+        self.push_event("job.progress", record.session_id.as_deref(), data.clone());
+        if record.kind.contains("analysis") {
+            self.push_event("analysis.progress", record.session_id.as_deref(), data);
+        }
+        self.notify.notify_waiters();
+        Ok(record)
     }
 
     /// Fails a job that runs with an explicit domain error.
@@ -875,6 +915,12 @@ impl McpState {
                         message: job
                             .error
                             .unwrap_or_else(|| format!("job {} failed", job.id)),
+                    }
+                    .into());
+                }
+                JobStatus::Cancelled => {
+                    return Err(DomainError::Internal {
+                        message: format!("job {} cancelled", job.id),
                     }
                     .into());
                 }

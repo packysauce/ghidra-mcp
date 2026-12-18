@@ -14,7 +14,9 @@ use serde_json::{json, Map, Value};
 use std::time::Duration;
 
 mod handlers;
-use handlers::{attach_session, daemon_status, open_session, shutdown_daemon, start_analysis};
+use handlers::{
+    attach_session, cancel_job, daemon_status, open_session, shutdown_daemon, start_analysis,
+};
 
 /// An operation that the daemon runs.
 pub(super) struct LocalOperation {
@@ -528,6 +530,37 @@ pub(super) const LOCAL_OPERATIONS: &[LocalOperation] = &[
                 Ok((format!("Job {job_id} finished"), json!({ "job": job })))
             })
         },
+    },
+    LocalOperation {
+        domain: "job",
+        name: "cancel",
+        description: concat!(
+            "Request cancellation of a running analysis job. Poll ghidra_job get until the ",
+            "job reaches cancelled."
+        ),
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "jobId": {
+                        "type": "string",
+                        "description": "The ID of the running job"
+                    }
+                },
+                "required": ["jobId"],
+                "additionalProperties": false
+            })
+        },
+        md5: Md5Rule::Absent,
+        basis: Basis::Own(Effects {
+            read_only: false,
+            mutates_program: false,
+            destructive: false,
+            idempotent: true,
+            allowed_during_analysis: true,
+            requires_transaction: false,
+        }),
+        run: |daemon, request| Box::pin(cancel_job(daemon, request)),
     },
     LocalOperation {
         domain: "job",

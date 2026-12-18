@@ -211,6 +211,8 @@ pub enum JobStatus {
     Completed,
     /// The job failed. `error` contains the reason.
     Failed,
+    /// The job was cancelled on request.
+    Cancelled,
 }
 
 /// A background job. `job.get` reads it, and `job.wait` waits for it.

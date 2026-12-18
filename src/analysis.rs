@@ -47,6 +47,12 @@ pub async fn start(
     let job_id = job.id.clone();
     tokio::spawn(async move {
         let outcome = run(&task_state, &md5, &job_id, Value::Object(params)).await;
+        if let Ok(value) = &outcome {
+            if value.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                let _ = task_state.cancel_job(&job_id);
+                return;
+            }
+        }
         task_state.finish_job(
             &job_id,
             outcome.map_err(|err| DomainError::from_error(&err)),
@@ -121,10 +127,7 @@ fn check_terminal_status(snapshot: &Value) -> Result<Option<Value>> {
                 .to_string();
             Err(DomainError::transaction_failed(reason).into())
         }
-        Some("cancelled") => Err(DomainError::Internal {
-            message: "analysis cancelled".to_string(),
-        }
-        .into()),
+        Some("cancelled") => Ok(Some(json!({ "analysis": snapshot, "cancelled": true }))),
         Some("idle") => Err(DomainError::Internal {
             message: "analysis did not start".to_string(),
         }

@@ -805,6 +805,12 @@ async fn wait_ready(
                 }
                 .into());
             }
+            JobStatus::Cancelled => {
+                return Err(DomainError::Internal {
+                    message: format!("job {job_id} cancelled"),
+                }
+                .into());
+            }
             JobStatus::Running => {}
         }
         let session = state.session(&md5)?;

@@ -4,11 +4,12 @@
 //! Execution handlers for multi-step local operations in [`super::LOCAL_OPERATIONS`].
 
 use super::{
-    millis_or, parse, AnalysisArgs, AttachArgs, Daemon, OpenArgs, Output, Request, ShutdownArgs,
+    millis_or, parse, AnalysisArgs, AttachArgs, Daemon, JobArgs, OpenArgs, Output, Request,
+    ShutdownArgs,
 };
 use crate::error::DomainError;
 use crate::import::{is_gpr_path, OpenOptions};
-use crate::model::{JobStatus, SessionRecord};
+use crate::model::{job_kind, JobStatus, SessionRecord};
 use crate::{analysis, session};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -243,4 +244,40 @@ pub(super) async fn start_analysis(daemon: &Daemon, request: Request) -> Result<
         format!("Analysis started for session {md5}")
     };
     Ok((text, json!({ "job": job })))
+}
+/// Runs `ghidra_job cancel`: requests analysis cancellation and marks the job cancelled.
+pub(super) async fn cancel_job(daemon: &Daemon, request: Request) -> Result<Output> {
+    let args: JobArgs = parse(&request.label, request.params)?;
+    let state = &daemon.state;
+    let job = state.job(&args.job_id)?;
+    if job.status != JobStatus::Running {
+        return Err(DomainError::invalid_argument(
+            "jobId",
+            format!("job is not running: {}", args.job_id),
+        )
+        .into());
+    }
+    if job.kind != job_kind::START_ANALYSIS {
+        return Err(DomainError::invalid_argument(
+            "jobId",
+            format!("job kind is not cancellable: {}", job.kind),
+        )
+        .into());
+    }
+    let Some(md5) = job.session_id.clone() else {
+        return Err(DomainError::invalid_argument(
+            "jobId",
+            format!("analysis job has no session: {}", args.job_id),
+        )
+        .into());
+    };
+    let response = session::call(state, &md5, "analysis.cancel", json!({})).await?;
+    if let Some(error) = response.error {
+        return Err(DomainError::from_bridge(response.status, &error).into());
+    }
+    let cancelled = state.cancel_job(&args.job_id)?;
+    Ok((
+        format!("Requested cancellation of job {}", args.job_id),
+        json!({ "job": cancelled }),
+    ))
 }

@@ -109,13 +109,13 @@ fn tool_definitions_have_routes_and_annotations() {
     );
     assert_eq!(
         tool("ghidra_decompilation")["annotations"]["readOnlyHint"],
-        true
+        false
     );
     assert_eq!(
         tool("ghidra_memory")["annotations"]["destructiveHint"],
         true
     );
-    assert_eq!(tool("ghidra_job")["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool("ghidra_job")["annotations"]["readOnlyHint"], false);
     assert_eq!(
         tool("ghidra_session")["annotations"]["destructiveHint"],
         true
